@@ -525,6 +525,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "disabled"
    },
    {
+      "beetle_saturn_internal_resolution",
+      "Internal Resolution",
+      NULL,
+      "Render at twice the horizontal and vertical resolution. VDP1's polygons and sprites and VDP2's rotating and zoomed backgrounds are drawn with the added detail; every other layer is doubled. The 640/704 modes and interlaced modes are already doubled in that direction and stay as they are. Has no effect on emulation. Raises the CPU load of the emulation thread and the VDP2 render thread. With run-ahead, VDP1 is mostly shown at native resolution.",
+      NULL,
+      "video",
+      {
+         { "1x", "Native" },
+         { "2x", NULL },
+         { NULL, NULL },
+      },
+      "1x"
+   },
+   {
       "beetle_saturn_deinterlacer",
       "Deinterlace Method",
       NULL,

@@ -67,7 +67,8 @@ SOURCES_C += \
 	$(CORE_EMU_DIR)/vdp1.c \
 	$(CORE_EMU_DIR)/vdp1_line.c \
 	$(CORE_EMU_DIR)/vdp1_sprite.c \
-	$(CORE_EMU_DIR)/vdp1_poly.c
+	$(CORE_EMU_DIR)/vdp1_poly.c \
+	$(CORE_EMU_DIR)/vdp1_up.c
 
 SOURCES_C += $(CORE_EMU_DIR)/ak93c45.c
 

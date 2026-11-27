@@ -57,6 +57,11 @@ typedef struct EmulateSpecStruct
    bool InterlaceOn;
    bool InterlaceField;
 
+   /* Set by the emulation code if this frame fills two rows of the
+      surface for each scanline (2x internal resolution). Not set with
+      InterlaceOn as an interlaced picture already has two rows. */
+   bool LineDouble;
+
    /* Skip rendering this frame if true.  Set by the driver code. */
    int skip;
 

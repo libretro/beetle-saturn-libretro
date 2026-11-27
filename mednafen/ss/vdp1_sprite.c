@@ -278,6 +278,9 @@ static INLINE int32_t SpriteBase(const uint16_t* cmd_data, const unsigned format
   VileTex_Setup(&PrimData.big_t, dmax + 1, tv[0], tv[1], w >> spr_w_shift_tab[cm], 0);
  }
 
+ if(VDP1_UpEnabled)
+  VDP1_Up_Quad(cmd_data, p, tex_base, tv, w >> spr_w_shift_tab[cm]);
+
  return ret;
 }
 

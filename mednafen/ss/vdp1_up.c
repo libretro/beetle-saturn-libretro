@@ -1,0 +1,702 @@
+/******************************************************************************/
+/* Mednafen Sega Saturn Emulation Module                                      */
+/******************************************************************************/
+/* vdp1_up.c - VDP1 drawing at twice the resolution
+**
+** This program is free software; you can redistribute it and/or
+** modify it under the terms of the GNU General Public License
+** as published by the Free Software Foundation; either version 2
+** of the License, or (at your option) any later version.
+**
+** This program is distributed in the hope that it will be useful,
+** but WITHOUT ANY WARRANTY; without even the implied warranty of
+** MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+** GNU General Public License for more details.
+**
+** You should have received a copy of the GNU General Public License
+** along with this program; if not, write to the Free Software Foundation, Inc.,
+** 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+*/
+
+/*
+** Draws every VDP1 command a second time, at 2x, into the framebuffers in
+** VDP1_UpFB. They are for display only. Emulation does not read them or count
+** time for them, and save states leave them out.
+**
+** A command is drawn whole when VDP1 starts on it.
+**
+** The method is VDP1's own. A quad is a series of lines from one edge to the
+** opposite edge, here at twice the coordinates. A native dot becomes a block of
+** 2x2 dots. A quad covers the whole block of each corner, so an unscaled sprite
+** is exactly doubled and quads that share an edge still meet.
+**
+** An 8 bpp framebuffer already has 1024 dots across, so it is drawn at twice the
+** height only. A native word holds two dots and becomes a block of 2x2 words.
+** The two words side by side in a block hold the same two dots.
+**
+** Rotated and double-density framebuffers are not drawn here. A command for one
+** of them marks the 2x framebuffer stale (VDP1_UpStale), and the native one is
+** shown instead.
+*/
+
+#include "vdp1_common.h"
+#include "../math_ops.h"
+
+/* Limit on the dots drawn at 2x in a frame, several times what VDP1 has time
+ * for. Only quads much larger than the screen reach it. */
+enum { UP_BUDGET = 8 << 20 };
+
+bool VDP1_UpEnabled = false;
+bool VDP1_UpStale[2];
+uint16_t VDP1_UpFB[2][VDP1_UP_W * VDP1_UP_H];
+
+static unsigned Which;		/* Index of the framebuffer being drawn */
+static unsigned ShiftX;		/* Log2 of the horizontal scale: 1, or 0 in 8 bpp */
+static int32_t Budget;
+
+static struct
+{
+ int32_t x0, y0, x1, y1;	/* Clip area, bounds included */
+ int32_t ux0, uy0, ux1, uy1;	/* User clip area, not drawn in if outside is set */
+ bool outside;
+ bool mesh;
+} Clip;
+
+static uint32_t (MDFN_FASTCALL *TexFn)(uint32_t);
+
+typedef struct
+{
+ int32_t d_error, d_error_inc, d_error_adj, d_error_cmp;
+ int32_t x, x_inc, x_error, x_error_inc, x_error_cmp;
+ int32_t y, y_inc, y_error, y_error_inc, y_error_cmp;
+ int32_t error_adj;
+ GourauderTheTerrible g;
+} up_edge;
+
+/* Rebuilds a 2x framebuffer from the native one. */
+void VDP1_Up_Sync(const unsigned which)
+{
+ uint32_t i;
+
+ for(i = 0; i < 0x20000; i++)
+  VDP1_Up_Poke(which, i, VDP1_FB[which][i]);
+
+ VDP1_UpStale[which] = false;
+}
+
+void VDP1_Up_SetDraw(const unsigned which)
+{
+ Which = which;
+
+ if(VDP1_UpEnabled && VDP1_UpStale[which])
+  VDP1_Up_Sync(which);
+}
+
+void VDP1_Up_StartDrawing(void)
+{
+ Budget = UP_BUDGET;
+}
+
+void VDP1_SetUpscale(const bool enabled)
+{
+ if(enabled && !VDP1_UpEnabled)
+ {
+  VDP1_Up_Sync(0);
+  VDP1_Up_Sync(1);
+ }
+ VDP1_UpEnabled = enabled;
+}
+
+/* DrawLineT's op is the command's color calculation bits (0 to 7) or one of
+ * these. 8 bpp has no color calculation. */
+enum { OP_MSB = 8, OP_8BPP = 9, OP_8BPP_MSB = 10 };
+
+static INLINE unsigned CommandOp(const uint16_t mode)
+{
+ if(VDP1_TVMR & VDP1_TVMR_8BPP)
+  return (mode & 0x8000) ? OP_8BPP_MSB : OP_8BPP;
+
+ return (mode & 0x8000) ? OP_MSB : (mode & 0x7);
+}
+
+/* p points to the first of the two words that hold the dot. */
+static MDFN_FORCE_INLINE void PlotDot8(uint16_t* const p, const int32_t x, const uint16_t pix, const int op)
+{
+ const unsigned shift = (x & 1) ? 0 : 8;
+ uint16_t word = *p;
+
+ if(op == OP_8BPP_MSB)
+  word |= 0x8000 & (0xFF << shift);
+ else
+  word = (word & (0xFF00 >> shift)) | ((pix & 0xFF) << shift);
+
+ p[0] = word;
+ p[1] = word;
+}
+
+static MDFN_FORCE_INLINE void PlotDot(uint16_t* const p, uint16_t pix, const int op, const GourauderTheTerrible* g)
+{
+ const uint16_t bg = *p;
+
+ if(op == OP_MSB)
+  pix = bg | 0x8000;
+ else if(op & 0x1)
+ {
+  if(op & 0x2)
+  {
+   if(op & 0x4)
+    pix = Gourauder_Apply(g, pix);
+   if(bg & 0x8000)
+    pix = ((pix + bg) - ((pix ^ bg) & 0x8421)) >> 1;
+  }
+  else if(op & 0x4)
+   pix = 0;
+  else
+   pix = (bg & 0x8000) ? (((bg & 0x7BDE) >> 1) | 0x8000) : bg;
+ }
+ else
+ {
+  if(op & 0x4)
+   pix = Gourauder_Apply(g, pix);
+  if(op & 0x2)
+   pix = ((pix & 0x7BDE) >> 1) | (pix & 0x8000);
+ }
+
+ *p = pix;
+}
+
+static INLINE bool DotMasked(const int32_t x, const int32_t y)
+{
+ if(Clip.mesh && ((x ^ y) & 1))
+  return true;
+
+ return Clip.outside && x >= Clip.ux0 && x <= Clip.ux1 && y >= Clip.uy0 && y <= Clip.uy1;
+}
+
+/* Draws a dot if it is inside the clip area. A line that leaves the area does
+ * not enter it again, so the macro then returns from DrawLineT. */
+#define UP_PLOT(px, py)								\
+ {										\
+  const int32_t qx = (px);							\
+  const int32_t qy = (py);							\
+										\
+  if((uint32_t)(qx - Clip.x0) > clip_w || (uint32_t)(qy - Clip.y0) > clip_h)	\
+  {										\
+   if(drawn)									\
+    return;									\
+  }										\
+  else										\
+  {										\
+   drawn = true;								\
+   if(!transparent && !(masked && DotMasked(qx, qy)))				\
+   {										\
+    if(op >= OP_8BPP)								\
+     PlotDot8(&fb[qy * VDP1_UP_W + (qx &~ 1)], qx, pix, op);			\
+    else									\
+     PlotDot(&fb[qy * VDP1_UP_W + qx], pix, op, &g);				\
+   }										\
+  }										\
+ }
+
+/* VDP1_SetupDrawLine() and VDP1_DrawLine_impl() without the cycle count, the
+ * suspension, and the hardware's register widths. */
+static MDFN_FORCE_INLINE void DrawLineT(line_vertex p0, line_vertex p1, const uint16_t mode, const int aa, const int textured, const int op)
+{
+ const bool gouraud = op < 8 && (op & 0x4);
+ const bool masked = Clip.mesh || Clip.outside;
+ const uint32_t clip_w = Clip.x1 - Clip.x0;
+ const uint32_t clip_h = Clip.y1 - Clip.y0;
+ uint16_t* const fb = VDP1_UpFB[Which];
+ GourauderTheTerrible g;
+ VileTex t;
+ uint32_t texel = 0;
+ uint16_t pix = VDP1_LineData.color;
+ bool transparent = false;
+ bool drawn = false;
+ int32_t dx, dy, abs_dx, abs_dy, x_inc, y_inc, x, y;
+ int32_t major_x, major_y, minor_x, minor_y, aa_x, aa_y;
+ int32_t error, error_inc, error_adj, error_cmp;
+ int32_t n, i;
+
+ if((p0.x < Clip.x0 && p1.x < Clip.x0) || (p0.x > Clip.x1 && p1.x > Clip.x1) ||
+    (p0.y < Clip.y0 && p1.y < Clip.y0) || (p0.y > Clip.y1 && p1.y > Clip.y1))
+  return;
+
+ /* The end that the line starts from decides which end codes stop it. */
+ if(!(mode & 0x800) && p0.y == p1.y && (p0.x > Clip.x1 || p0.x < Clip.x0))
+ {
+  const line_vertex tmp = p0;
+
+  p0 = p1;
+  p1 = tmp;
+ }
+
+ dx = p1.x - p0.x;
+ dy = p1.y - p0.y;
+ abs_dx = abs(dx);
+ abs_dy = abs(dy);
+ x_inc = (dx >= 0) ? 1 : -1;
+ y_inc = (dy >= 0) ? 1 : -1;
+ n = ((abs_dx > abs_dy) ? abs_dx : abs_dy) + 1;
+
+ Budget -= n;
+
+ if(gouraud)
+  Gourauder_Setup(&g, n, p0.g, p1.g);
+
+ if(textured)
+ {
+  const int32_t abs_dt = abs(p1.t - p0.t);
+  const int32_t native_dx = abs_dx >> ShiftX;
+  const int32_t native_dy = abs_dy >> 1;
+
+  VDP1_LineData.ec_count = 2;
+
+  /* High speed shrink skips every other texel and ignores end codes if the
+   * native line is shorter than its texture. At 2x the texels are skipped only
+   * if the 2x line is shorter than the texture too. */
+  if((mode & 0x1000) && native_dx < abs_dt && native_dy < abs_dt)
+   VDP1_LineData.ec_count = 0x7FFFFFFF;
+
+  if((mode & 0x1000) && (n - 1) < abs_dt)
+   VileTex_Setup(&t, n, p0.t >> 1, p1.t >> 1, 2, (bool)(VDP1_FBCR & VDP1_FBCR_EOS));
+  else
+   VileTex_Setup(&t, n, p0.t, p1.t, 1, 0);
+
+  texel = TexFn(VileTex_Current(&t));
+ }
+
+ if(abs_dy > abs_dx)
+ {
+  major_x = 0;
+  major_y = y_inc;
+  minor_x = x_inc;
+  minor_y = 0;
+  aa_x = (y_inc < 0) ? ((x_inc < 0) ? -1 : 0) : ((x_inc < 0) ? 0 : 1);
+  aa_y = -aa_x;
+  error_inc = 2 * abs_dx;
+  error_adj = 2 * abs_dy;
+  error = -abs_dy - 1;
+  error_cmp = (dy < 0 && !aa) ? -1 : 0;
+ }
+ else
+ {
+  major_x = x_inc;
+  major_y = 0;
+  minor_x = 0;
+  minor_y = y_inc;
+  aa_x = (x_inc < 0) ? ((y_inc < 0) ? 0 : 1) : ((y_inc < 0) ? -1 : 0);
+  aa_y = aa_x;
+  error_inc = 2 * abs_dy;
+  error_adj = 2 * abs_dx;
+  error = -abs_dx - 1;
+  error_cmp = (dx < 0 && !aa) ? -1 : 0;
+ }
+
+ if(aa)
+ {
+  error++;
+  error_cmp++;
+ }
+
+ error -= error_inc;
+ x = p0.x - major_x;
+ y = p0.y - major_y;
+
+ for(i = 0; i < n; i++)
+ {
+  if(textured)
+  {
+   while(VileTex_IncPending(&t))
+   {
+    texel = TexFn(VileTex_DoPendingInc(&t));
+
+    if(!(mode & 0x80) && VDP1_LineData.ec_count <= 0)
+     return;
+   }
+   VileTex_AddError(&t);
+   transparent = ((mode & 0xC0) == 0xC0) ? false : (texel >> 31);
+   pix = texel;
+  }
+
+  x += major_x;
+  y += major_y;
+  error += error_inc;
+
+  if(error >= error_cmp)
+  {
+   error -= error_adj;
+
+   if(aa)
+    UP_PLOT(x + aa_x, y + aa_y);
+
+   x += minor_x;
+   y += minor_y;
+  }
+
+  UP_PLOT(x, y);
+
+  if(gouraud)
+   Gourauder_Step(&g);
+ }
+}
+
+#define UP_LINE_FN(name, aa, textured, op)						\
+ static void name##_##op(const line_vertex* p0, const line_vertex* p1, const uint16_t mode)	\
+ { DrawLineT(*p0, *p1, mode, aa, textured, op); }
+
+#define UP_LINE_FNS(name, aa, textured)							\
+ UP_LINE_FN(name, aa, textured, 0) UP_LINE_FN(name, aa, textured, 1)			\
+ UP_LINE_FN(name, aa, textured, 2) UP_LINE_FN(name, aa, textured, 3)			\
+ UP_LINE_FN(name, aa, textured, 4) UP_LINE_FN(name, aa, textured, 5)			\
+ UP_LINE_FN(name, aa, textured, 6) UP_LINE_FN(name, aa, textured, 7)			\
+ UP_LINE_FN(name, aa, textured, 8) UP_LINE_FN(name, aa, textured, 9)			\
+ UP_LINE_FN(name, aa, textured, 10)
+
+#define UP_LINE_TAB(name)								\
+ { name##_0, name##_1, name##_2, name##_3, name##_4, name##_5, name##_6, name##_7,	\
+   name##_8, name##_9, name##_10 }
+
+UP_LINE_FNS(DrawLine, 0, 0)
+UP_LINE_FNS(DrawPolyLine, 1, 0)
+UP_LINE_FNS(DrawSpriteLine, 1, 1)
+
+typedef void (*up_line_fn)(const line_vertex*, const line_vertex*, const uint16_t);
+
+static const up_line_fn LineTab[3][11] =
+{
+ UP_LINE_TAB(DrawLine), UP_LINE_TAB(DrawPolyLine), UP_LINE_TAB(DrawSpriteLine)
+};
+
+/* Returns false if the command is not drawn at 2x. */
+static bool SetupCommand(const uint16_t mode)
+{
+ if(!VDP1_UpEnabled || VDP1_UpStale[Which])
+  return false;
+
+ if((VDP1_TVMR & VDP1_TVMR_ROTATE) || (VDP1_FBCR & VDP1_FBCR_DIE))
+ {
+  VDP1_UpStale[Which] = true;
+  return false;
+ }
+
+ ShiftX = (VDP1_TVMR & VDP1_TVMR_8BPP) ? 0 : 1;
+ Clip.mesh = (bool)(mode & 0x100);
+
+ if(Clip.mesh && VDP1_MeshImproved && ShiftX)
+ {
+  /* The native drawing puts these in VDP1_MeshFB, which has no 2x version. */
+  if(!(mode & 0x8003))
+   return false;
+  /* It draws the other mesh commands solid. */
+  Clip.mesh = false;
+ }
+
+ Clip.x0 = 0;
+ Clip.y0 = 0;
+ Clip.x1 = ((VDP1_SysClipX & 0x3FF) << ShiftX) + ShiftX;
+ Clip.y1 = ((VDP1_SysClipY & 0x3FF) << 1) + 1;
+
+ if(Clip.x1 > VDP1_UP_W - 1)
+  Clip.x1 = VDP1_UP_W - 1;
+ if(Clip.y1 > VDP1_UP_H - 1)
+  Clip.y1 = VDP1_UP_H - 1;
+
+ Clip.ux0 = (VDP1_UserClipX0 & 0x3FF) << ShiftX;
+ Clip.uy0 = (VDP1_UserClipY0 & 0x3FF) << 1;
+ Clip.ux1 = ((VDP1_UserClipX1 & 0x3FF) << ShiftX) + ShiftX;
+ Clip.uy1 = ((VDP1_UserClipY1 & 0x3FF) << 1) + 1;
+ Clip.outside = (mode & 0x600) == 0x600;
+
+ if((mode & 0x600) == 0x400)
+ {
+  if(Clip.x0 < Clip.ux0)
+   Clip.x0 = Clip.ux0;
+  if(Clip.y0 < Clip.uy0)
+   Clip.y0 = Clip.uy0;
+  if(Clip.x1 > Clip.ux1)
+   Clip.x1 = Clip.ux1;
+  if(Clip.y1 > Clip.uy1)
+   Clip.y1 = Clip.uy1;
+ }
+
+ return Clip.x0 <= Clip.x1 && Clip.y0 <= Clip.y1;
+}
+
+/* Whether the native drawing treats an untextured command's color as opaque. */
+static bool ColorOpaque(const uint16_t mode)
+{
+ if(((mode >> 3) & 0x7) >= 0x6)
+  return true;
+
+ return (int32_t)(VDP1_TexFetchTab[(mode >> 3) & 0x1F](0xFFFFFFFF)) >= 0;
+}
+
+static INLINE bool SamePoint(const line_vertex* a, const line_vertex* b)
+{
+ return a->x == b->x && a->y == b->y;
+}
+
+/* Scales a quad's corners to 2x, each to the outermost dot of its block. */
+static void ExpandQuad(line_vertex* p)
+{
+ /* A quad with two pairs of equal corners is a line, one block thick. */
+ const bool pairs_v = SamePoint(&p[0], &p[1]) && SamePoint(&p[3], &p[2]);
+ const bool pairs_h = SamePoint(&p[0], &p[3]) && SamePoint(&p[1], &p[2]);
+ const int32_t dx = p[2].x - p[0].x;
+ const int32_t dy = p[2].y - p[0].y;
+ const int32_t sum_x = p[0].x + p[1].x + p[2].x + p[3].x;
+ const int32_t sum_y = p[0].y + p[1].y + p[2].y + p[3].y;
+ int i;
+
+ for(i = 0; i < 4; i++)
+ {
+  const bool right = (i == 1 || i == 2);
+  const bool bottom = (i >= 2);
+  int32_t ox, oy;
+
+  if(pairs_v != pairs_h)
+  {
+   const bool side = pairs_v ? right : bottom;
+   const bool far_end = pairs_v ? bottom : right;
+
+   if(abs(dx) >= abs(dy))
+   {
+    ox = far_end ? (dx > 0) : (dx < 0);
+    oy = side;
+   }
+   else
+   {
+    ox = side;
+    oy = far_end ? (dy > 0) : (dy < 0);
+   }
+  }
+  else
+  {
+   ox = (p[i].x * 4 > sum_x) || (p[i].x * 4 == sum_x && right);
+   oy = (p[i].y * 4 > sum_y) || (p[i].y * 4 == sum_y && bottom);
+  }
+
+  p[i].x = ShiftX ? (p[i].x * 2 + ox) : p[i].x;
+  p[i].y = p[i].y * 2 + oy;
+ }
+}
+
+/* EdgeStepper_Setup() without the hardware's register widths. */
+static void SetupEdge(up_edge* e, const line_vertex* p0, const line_vertex* p1, const int32_t dmax, const bool gouraud)
+{
+ const int32_t dx = p1->x - p0->x;
+ const int32_t dy = p1->y - p0->y;
+ const int32_t abs_dx = abs(dx);
+ const int32_t abs_dy = abs(dy);
+ const int32_t len = (abs_dx > abs_dy) ? abs_dx : abs_dy;
+
+ e->x = p0->x;
+ e->x_inc = (dx >= 0) ? 1 : -1;
+ e->x_error = -len - 1;
+ e->x_error_inc = 2 * abs_dx;
+ e->x_error_cmp = (dy < 0) ? -1 : 0;
+
+ e->y = p0->y;
+ e->y_inc = (dy >= 0) ? 1 : -1;
+ e->y_error = -len - 1;
+ e->y_error_inc = 2 * abs_dy;
+ e->y_error_cmp = (dx < 0) ? -1 : 0;
+
+ e->error_adj = 2 * len;
+
+ e->d_error = -dmax - 1;
+ e->d_error_inc = 2 * len;
+ e->d_error_adj = 2 * dmax;
+ e->d_error_cmp = (((abs_dy > abs_dx) ? dy : dx) < 0) ? -1 : 0;
+
+ if(gouraud)
+  Gourauder_Setup(&e->g, len + 1, p0->g, p1->g);
+}
+
+static INLINE void StepEdge(up_edge* e, const bool gouraud)
+{
+ e->d_error += e->d_error_inc;
+ if(e->d_error < e->d_error_cmp)
+  return;
+ e->d_error -= e->d_error_adj;
+
+ e->x_error += e->x_error_inc;
+ if(e->x_error >= e->x_error_cmp)
+ {
+  e->x += e->x_inc;
+  e->x_error -= e->error_adj;
+ }
+
+ e->y_error += e->y_error_inc;
+ if(e->y_error >= e->y_error_cmp)
+ {
+  e->y += e->y_inc;
+  e->y_error -= e->error_adj;
+ }
+
+ if(gouraud)
+  Gourauder_Step(&e->g);
+}
+
+/* Draws a quad.
+ *
+ * np: the four corners, as the native drawing uses them.
+ * rows: a sprite's texture rows at the first and the last line, or NULL for a
+ * polygon. */
+void VDP1_Up_Quad(const uint16_t* cmd_data, const line_vertex* np, const uint32_t tex_base, const int32_t* rows, const int32_t row_size)
+{
+ const uint16_t mode = cmd_data[0x2];
+ const bool gouraud = CommandOp(mode) < OP_MSB && (mode & 0x4);
+ const up_line_fn fn = LineTab[rows ? 2 : 1][CommandOp(mode)];
+ line_data saved;
+ line_vertex p[4], l0, l1;
+ up_edge e0, e1;
+ VileTex row;
+ int32_t dmax, i;
+
+ if(!SetupCommand(mode))
+  return;
+
+ /* The native drawing and save states also use VDP1_LineData. */
+ saved = VDP1_LineData;
+
+ if(!rows && !ColorOpaque(mode))
+ {
+  VDP1_LineData = saved;
+  return;
+ }
+
+ for(i = 0; i < 4; i++)
+ {
+  p[i].x = sign_x_to_s32(13, np[i].x);
+  p[i].y = sign_x_to_s32(13, np[i].y);
+  p[i].g = gouraud ? np[i].g : 0;
+  p[i].t = 0;
+ }
+ ExpandQuad(p);
+
+ dmax = abs(p[3].x - p[0].x);
+ if(abs(p[3].y - p[0].y) > dmax)
+  dmax = abs(p[3].y - p[0].y);
+ if(abs(p[2].x - p[1].x) > dmax)
+  dmax = abs(p[2].x - p[1].x);
+ if(abs(p[2].y - p[1].y) > dmax)
+  dmax = abs(p[2].y - p[1].y);
+
+ SetupEdge(&e0, &p[0], &p[3], dmax, gouraud);
+ SetupEdge(&e1, &p[1], &p[2], dmax, gouraud);
+
+ l0 = p[0];
+ l1 = p[1];
+ if(rows)
+ {
+  TexFn = VDP1_TexFetchTab[(mode >> 3) & 0x1F];
+  VileTex_Setup(&row, dmax + 1, rows[0], rows[1], row_size, 0);
+  l0.t = saved.p[0].t;
+  l1.t = saved.p[1].t;
+ }
+
+ for(i = 0; i <= dmax && Budget > 0; i++)
+ {
+  l0.x = e0.x;
+  l0.y = e0.y;
+  l1.x = e1.x;
+  l1.y = e1.y;
+
+  if(gouraud)
+  {
+   l0.g = Gourauder_Current(&e0.g);
+   l1.g = Gourauder_Current(&e1.g);
+  }
+
+  if(rows)
+   VDP1_LineData.tex_base = tex_base + VileTex_PreStep(&row);
+
+  Budget--;
+  fn(&l0, &l1, mode);
+
+  StepEdge(&e0, gouraud);
+  StepEdge(&e1, gouraud);
+ }
+
+ if(Budget <= 0)
+  VDP1_UpStale[Which] = true;
+
+ VDP1_LineData = saved;
+}
+
+/* Draws each line of the command one block thick, as two lines side by side. */
+void VDP1_Up_Line(const uint16_t* cmd_data)
+{
+ const uint16_t mode = cmd_data[0x2];
+ const up_line_fn fn = LineTab[0][CommandOp(mode)];
+ const unsigned num_lines = (cmd_data[0] & 0x1) ? 4 : 1;
+ line_data saved;
+ unsigned n, i;
+
+ if(!SetupCommand(mode))
+  return;
+
+ saved = VDP1_LineData;
+
+ for(n = 0; n < num_lines && ColorOpaque(mode); n++)
+ {
+  line_vertex p[2];
+  int32_t dx, dy;
+
+  for(i = 0; i < 2; i++)
+  {
+   const unsigned v = ((n + i) << 1) & 0x7;
+
+   p[i].x = sign_x_to_s32(13, sign_x_to_s32(13, cmd_data[0x6 + v]) + VDP1_LocalX);
+   p[i].y = sign_x_to_s32(13, sign_x_to_s32(13, cmd_data[0x7 + v]) + VDP1_LocalY);
+   p[i].g = (mode & 0x4) ? VDP1_VRAM[((cmd_data[0xE] << 2) + ((n + i) & 0x3)) & 0x3FFFF] : 0;
+   p[i].t = 0;
+  }
+
+  dx = p[1].x - p[0].x;
+  dy = p[1].y - p[0].y;
+
+  for(i = 0; i < 2; i++)
+  {
+   line_vertex q0 = p[0];
+   line_vertex q1 = p[1];
+
+   q0.x = q0.x * (1 + (int32_t)ShiftX);
+   q0.y = q0.y * 2;
+   q1.x = q1.x * (1 + (int32_t)ShiftX);
+   q1.y = q1.y * 2;
+
+   if(abs(dx) >= abs(dy))
+   {
+    if(ShiftX)
+    {
+     q0.x += (dx < 0);
+     q1.x += (dx >= 0);
+    }
+    q0.y += i;
+    q1.y += i;
+   }
+   else
+   {
+    /* In 8 bpp a native dot is one dot wide here. */
+    if(i && !ShiftX)
+     break;
+
+    q0.y += (dy < 0);
+    q1.y += (dy > 0);
+    q0.x += i;
+    q1.x += i;
+   }
+
+   if(Budget > 0)
+    fn(&q0, &q1, mode);
+  }
+ }
+
+ if(Budget <= 0)
+  VDP1_UpStale[Which] = true;
+
+ VDP1_LineData = saved;
+}

@@ -44,6 +44,7 @@ void VDP2REND_StartFrame(struct EmulateSpecStruct* espec, const bool clock28m, c
 void VDP2REND_EndFrame(void);
 void VDP2REND_Reset(bool powering_up) MDFN_COLD;
 void VDP2REND_SetDeinterlaceMode(unsigned mode) MDFN_COLD;
+void VDP2REND_SetUpscale(bool enabled) MDFN_COLD;
 
 /* Array reference parameters (uint16_t (&rr)[0x100] etc.) replaced
  * with plain pointers: the body indexes rr[i] (works with the
@@ -70,6 +71,8 @@ struct VDP2Rend_RotVars
  int32_t kx, ky;	 // .16
  uint32_t KAstAccum;
  uint32_t DKAx;
+ int32_t XspStep, YspStep;	/* .10, change in Xsp and Ysp to the next line */
+ uint32_t KAstStep;		/* Change in KAstAccum to the next line */
 };
 
 struct VDP2Rend_LIB
@@ -98,6 +101,9 @@ struct VDP2Rend_LIB
  // texel's own priority bits + SpritePrioNum[] lookup as FBMeshPrio).
  // Sized to the hires output width.
  uint8_t vdp1_winprio[704];
+ /* The line's two rows from VDP1's 2x framebuffer, if vdp1_up_valid is set. */
+ uint16_t vdp1_up[2][704];
+ bool vdp1_up_valid;
 };
 
 #ifdef __cplusplus

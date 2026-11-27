@@ -210,6 +210,24 @@ static INLINE int32_t VDP1_AdjustDrawTiming(const int32_t cycles) {
 
 bool VDP1_SetupDrawLine(int32_t* const cycle_counter, const bool AA, const bool Textured, const uint16_t mode);
 
+/* The 2x framebuffers. vdp1_up.c describes them. */
+enum { VDP1_UP_W = 1024, VDP1_UP_H = 512 };
+MDFN_HIDE extern bool VDP1_UpEnabled;
+MDFN_HIDE extern bool VDP1_UpStale[2];
+MDFN_HIDE extern uint16_t VDP1_UpFB[2][VDP1_UP_W * VDP1_UP_H];
+
+void VDP1_Up_Sync(const unsigned which);
+void VDP1_Up_SetDraw(const unsigned which);
+void VDP1_Up_StartDrawing(void);
+void VDP1_Up_Quad(const uint16_t* cmd_data, const line_vertex* np, const uint32_t tex_base, const int32_t* rows, const int32_t row_size);
+void VDP1_Up_Line(const uint16_t* cmd_data);
+
+/* Writes a native framebuffer word to its 2x2 block in the 2x framebuffer. */
+static INLINE void VDP1_Up_Poke(const unsigned which, const uint32_t offs, const uint16_t value) {
+ uint16_t* const d = &VDP1_UpFB[which][((offs >> 9) * 2 * VDP1_UP_W) + ((offs & 0x1FF) << 1)];
+ d[0] = value; d[1] = value; d[VDP1_UP_W] = value; d[VDP1_UP_W + 1] = value;
+}
+
 /* ---------------------------------------------------------------------------
  * VDP1_ASSUME_FOLDED -- compile-time guarantee that a template-engine
  * parameter constant-folds.

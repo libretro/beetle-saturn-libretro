@@ -162,6 +162,9 @@ static INLINE int32_t CMD_PolygonG_T(const uint16_t* cmd_data, const int gouraud
  PrimData.iter = dmax;
  PrimData.need_line_resume = false;
 
+ if(VDP1_UpEnabled)
+  VDP1_Up_Quad(cmd_data, p, 0, NULL, 0);
+
  return ret;
 }
 

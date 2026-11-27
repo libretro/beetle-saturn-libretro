@@ -60,7 +60,11 @@ MDFN_FASTCALL uint16_t VDP1_Read16_DB(uint32_t A) MDFN_HOT;
 
 void VDP1_SetHBVB(const sscpu_timestamp_t event_timestamp, const bool new_hb_status, const bool new_vb_status);
 
-bool VDP1_GetLine(const int line, uint16_t* buf, uint16_t* mesh_buf, uint16_t* alt_buf, uint16_t* alt_mesh_buf, bool* alt_valid, unsigned w, uint32_t rot_x, uint32_t rot_y, uint32_t rot_xinc, uint32_t rot_yinc);
+/* If up_valid is set on return, up_buf has the line's two 2x rows, 704 words apart. */
+bool VDP1_GetLine(const int line, uint16_t* buf, uint16_t* mesh_buf, uint16_t* alt_buf, uint16_t* alt_mesh_buf, bool* alt_valid, uint16_t* up_buf, bool* up_valid, unsigned w, uint32_t rot_x, uint32_t rot_y, uint32_t rot_xinc, uint32_t rot_yinc);
+
+/* Turns VDP1's 2x drawing on or off. Call it from the emulation thread. */
+void VDP1_SetUpscale(const bool enabled) MDFN_COLD;
 
 /* Toggle the "improved mesh transparency" mode for VDP1 mesh-bit
    primitives (mode bit 8 / MSH). When false (default), mesh

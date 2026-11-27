@@ -278,6 +278,10 @@ void VDP1_Reset(bool powering_up)
 
  memset(&EraseParams, 0, sizeof(EraseParams));
  EraseYCounter = ~0U;
+
+ VDP1_UpStale[0] = true;
+ VDP1_UpStale[1] = true;
+ VDP1_Up_SetDraw(FBDrawWhich);
 }
 
 static int32_t CMD_SetUserClip(const uint16_t* cmd_data)
@@ -856,6 +860,8 @@ static void StartDrawing(void)
  CommandPhase = 0;
 
  CycleCounter = VDP1_UpdateTimingGran;
+
+ VDP1_Up_StartDrawing();
 }
 
 void VDP1_SetHBVB(const sscpu_timestamp_t event_timestamp, const bool new_hb_status, const bool new_vb_status)
@@ -930,6 +936,8 @@ void VDP1_SetHBVB(const sscpu_timestamp_t event_timestamp, const bool new_hb_sta
        // is the "no mesh pixel here" marker.
        mfbyptr[x & EraseParams.fb_x_mask] = 0;
        amfbyptr[x & EraseParams.fb_x_mask] = 0;
+       if(VDP1_UpEnabled)
+        VDP1_Up_Poke(!FBDrawWhich, &fbyptr[x & EraseParams.fb_x_mask] - VDP1_FB[!FBDrawWhich], EraseParams.fill_data);
        x++;
       }
       count -= 8;
@@ -959,6 +967,7 @@ void VDP1_SetHBVB(const sscpu_timestamp_t event_timestamp, const bool new_hb_sta
     VDP1_AltFBDrawWhichPtr = VDP1_AltFB[FBDrawWhich];
     VDP1_MeshFBDrawWhichPtr = VDP1_MeshFB[FBDrawWhich];
     VDP1_AltMeshFBDrawWhichPtr = VDP1_AltMeshFB[FBDrawWhich];
+    VDP1_Up_SetDraw(FBDrawWhich);
 
     // Unconditionally clear the new draw side of VDP1_MeshFB. Game-driven erase
     // (VBErase, per-scanline GetLine erase) is gated on the game's VDP1_FBCR/
@@ -1010,9 +1019,31 @@ void VDP1_SetHBVB(const sscpu_timestamp_t event_timestamp, const bool new_hb_sta
  vbcdpending |= old_vb_status ^ vb_status;
 }
 
-bool VDP1_GetLine(const int line, uint16_t* buf, uint16_t* mesh_buf, uint16_t* alt_buf, uint16_t* alt_mesh_buf, bool* alt_valid, unsigned w, uint32_t rot_x, uint32_t rot_y, uint32_t rot_xinc, uint32_t rot_yinc)
+bool VDP1_GetLine(const int line, uint16_t* buf, uint16_t* mesh_buf, uint16_t* alt_buf, uint16_t* alt_mesh_buf, bool* alt_valid, uint16_t* up_buf, bool* up_valid, unsigned w, uint32_t rot_x, uint32_t rot_y, uint32_t rot_xinc, uint32_t rot_yinc)
 {
  bool ret = false;
+
+ *up_valid = VDP1_UpEnabled && !VDP1_UpStale[!FBDrawWhich] && !(VDP1_TVMR & VDP1_TVMR_ROTATE);
+ if(*up_valid)
+ {
+  const uint16_t* const up = &VDP1_UpFB[!FBDrawWhich][(line & 0xFF) * 2 * VDP1_UP_W];
+
+  if(VDP1_TVMR & VDP1_TVMR_8BPP)
+  {
+   /* The two words side by side in a block hold the same two dots. */
+   for(unsigned i = 0; MDFN_LIKELY(i < w); i++)
+   {
+    up_buf[i] = up[i << 1];
+    up_buf[704 + i] = up[VDP1_UP_W + (i << 1)];
+   }
+  }
+  else
+  {
+   memcpy(up_buf, up, (size_t)w * 2 * sizeof(uint16_t));
+   memcpy(up_buf + 704, up + VDP1_UP_W, (size_t)w * 2 * sizeof(uint16_t));
+  }
+ }
+
  const bool read_alt = VDP1_AltFieldCapture && (VDP1_FBCR & VDP1_FBCR_DIE) && alt_buf && alt_mesh_buf;
  if(alt_valid)
   *alt_valid = read_alt;
@@ -1188,6 +1219,8 @@ bool VDP1_GetLine(const int line, uint16_t* buf, uint16_t* mesh_buf, uint16_t* a
     afbyptr[x & EraseParams.fb_x_mask] = EraseParams.fill_data;
     mfbyptr[x & EraseParams.fb_x_mask] = 0;
     amfbyptr[x & EraseParams.fb_x_mask] = 0;
+    if(VDP1_UpEnabled)
+     VDP1_Up_Poke(!FBDrawWhich, &fbyptr[x & EraseParams.fb_x_mask] - VDP1_FB[!FBDrawWhich], EraseParams.fill_data);
     x++;
    }
   } while(x < EraseParams.x_bound);
@@ -1346,6 +1379,8 @@ MDFN_FASTCALL void VDP1_Write8_DB(uint32_t A, uint16_t DB)
 #else
   ((uint8_t*)VDP1_FB[FBDrawWhich])[fbo_ ^ 1] = val_;
 #endif
+  if(VDP1_UpEnabled)
+   VDP1_Up_Poke(FBDrawWhich, fbo_ >> 1, VDP1_FB[FBDrawWhich][fbo_ >> 1]);
   return;
  }
 
@@ -1370,6 +1405,8 @@ MDFN_FASTCALL void VDP1_Write16_DB(uint32_t A, uint16_t DB)
    FBA = (FBA & 0x1FF) | ((FBA << 1) & 0x3FC00) | ((FBA >> 8) & 0x200);
 
   VDP1_FB[FBDrawWhich][(FBA >> 1) & 0x1FFFF] = DB;
+  if(VDP1_UpEnabled)
+   VDP1_Up_Poke(FBDrawWhich, (FBA >> 1) & 0x1FFFF, DB);
   return;
  }
 
@@ -1631,6 +1668,11 @@ void VDP1_StateAction(StateMem* sm, const unsigned load, const bool data_only)
   VDP1_AltFBDrawWhichPtr = VDP1_AltFB[FBDrawWhich];
   VDP1_MeshFBDrawWhichPtr = VDP1_MeshFB[FBDrawWhich];
   VDP1_AltMeshFBDrawWhichPtr = VDP1_AltMeshFB[FBDrawWhich];
+
+  VDP1_UpStale[0] = true;
+  VDP1_UpStale[1] = true;
+  VDP1_Up_SetDraw(FBDrawWhich);
+  VDP1_Up_StartDrawing();
 
   if(load < 0x00102500)
   {

@@ -94,6 +94,12 @@ with tempfile.TemporaryDirectory(prefix='saturn-tests-') as directory:
     uclip = compile_test('vdp1_user_clip_test',
                          [p for p in objects if Path(p).name != 'vdp1.o'])
     run([str(uclip)], timeout=60)
+    geometry = compile_test('libretro_geometry_test',
+                            [p for p in objects if Path(p).name != 'libretro.o'])
+    run([str(geometry)], timeout=60)
+    vdp1_up = compile_test('vdp1_up_test',
+                           [p for p in objects if Path(p).name != 'vdp1.o'])
+    run([str(vdp1_up)], timeout=60)
     stv_load = compile_test('stv_rom_load_test', objects)
     stv_roms = scratch / 'stv_roms'
     stv_roms.mkdir()
