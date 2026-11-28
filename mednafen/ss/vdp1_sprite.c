@@ -130,6 +130,9 @@ static int32_t SpriteResumeBase(const uint16_t* cmd_data, const int gourauden)
  PrimData.big_t = big_t;
  PrimData.iter = iter;
 
+ if(VDP1_UpEnabled)
+  VDP1_Up_Advance(iter + 1);
+
  return ret;
 }
 

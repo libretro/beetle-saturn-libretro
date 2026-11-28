@@ -117,6 +117,9 @@ static int32_t PolygonResumeBase(const uint16_t* cmd_data, const int gourauden)
  PrimData.e[1] = e1;
  PrimData.iter = iter;
 
+ if(VDP1_UpEnabled)
+  VDP1_Up_Advance(iter + 1);
+
  return ret;
 }
 

@@ -23,7 +23,9 @@
 ** VDP1_UpFB. They are for display only. Emulation does not read them or count
 ** time for them, and save states leave them out.
 **
-** A command is drawn whole when VDP1 starts on it.
+** A quad is drawn in step with the native one, because a game can swap the
+** framebuffers or change the texture while the quad is half drawn. Lines and
+** polylines are drawn whole when VDP1 starts on them.
 **
 ** The method is VDP1's own. A quad is a series of lines from one edge to the
 ** opposite edge, here at twice the coordinates. A native dot becomes a block of
@@ -73,6 +75,23 @@ typedef struct
  GourauderTheTerrible g;
 } up_edge;
 
+typedef void (*up_line_fn)(const line_vertex*, const line_vertex*, const uint16_t);
+
+/* The quad that VDP1_Up_Advance() is drawing. */
+static struct
+{
+ bool active;
+ bool gouraud;
+ bool textured;
+ uint16_t mode;
+ uint32_t tex_base;
+ int32_t lines, done, native_lines;
+ up_line_fn fn;
+ line_vertex l0, l1;
+ up_edge e0, e1;
+ VileTex row;
+} Quad;
+
 /* Rebuilds a 2x framebuffer from the native one. */
 void VDP1_Up_Sync(const unsigned which)
 {
@@ -87,6 +106,7 @@ void VDP1_Up_Sync(const unsigned which)
 void VDP1_Up_SetDraw(const unsigned which)
 {
  Which = which;
+ Quad.active = false;
 
  if(VDP1_UpEnabled && VDP1_UpStale[which])
   VDP1_Up_Sync(which);
@@ -95,14 +115,17 @@ void VDP1_Up_SetDraw(const unsigned which)
 void VDP1_Up_StartDrawing(void)
 {
  Budget = UP_BUDGET;
+ Quad.active = false;
 }
 
+/* Turning 2x on takes effect when VDP1_Up_SetDraw() rebuilds a framebuffer. */
 void VDP1_SetUpscale(const bool enabled)
 {
  if(enabled && !VDP1_UpEnabled)
  {
-  VDP1_Up_Sync(0);
-  VDP1_Up_Sync(1);
+  VDP1_UpStale[0] = true;
+  VDP1_UpStale[1] = true;
+  Quad.active = false;
  }
  VDP1_UpEnabled = enabled;
 }
@@ -361,8 +384,6 @@ UP_LINE_FNS(DrawLine, 0, 0)
 UP_LINE_FNS(DrawPolyLine, 1, 0)
 UP_LINE_FNS(DrawSpriteLine, 1, 1)
 
-typedef void (*up_line_fn)(const line_vertex*, const line_vertex*, const uint16_t);
-
 static const up_line_fn LineTab[3][11] =
 {
  UP_LINE_TAB(DrawLine), UP_LINE_TAB(DrawPolyLine), UP_LINE_TAB(DrawSpriteLine)
@@ -539,32 +560,31 @@ static INLINE void StepEdge(up_edge* e, const bool gouraud)
   Gourauder_Step(&e->g);
 }
 
-/* Draws a quad.
- *
- * np: the four corners, as the native drawing uses them.
- * rows: a sprite's texture rows at the first and the last line, or NULL for a
- * polygon. */
+/* Sets up a quad after the native drawing has set up its own. VDP1_Up_Advance()
+ * draws the lines.
+ * np: the native corners. rows: a sprite's texture rows at the first and the
+ * last line, or NULL for a polygon. */
 void VDP1_Up_Quad(const uint16_t* cmd_data, const line_vertex* np, const uint32_t tex_base, const int32_t* rows, const int32_t row_size)
 {
  const uint16_t mode = cmd_data[0x2];
  const bool gouraud = CommandOp(mode) < OP_MSB && (mode & 0x4);
- const up_line_fn fn = LineTab[rows ? 2 : 1][CommandOp(mode)];
- line_data saved;
- line_vertex p[4], l0, l1;
- up_edge e0, e1;
- VileTex row;
+ line_vertex p[4];
  int32_t dmax, i;
+
+ Quad.active = false;
 
  if(!SetupCommand(mode))
   return;
 
- /* The native drawing and save states also use VDP1_LineData. */
- saved = VDP1_LineData;
-
- if(!rows && !ColorOpaque(mode))
+ if(!rows)
  {
+  /* The native drawing and save states also use VDP1_LineData. */
+  const line_data saved = VDP1_LineData;
+  const bool opaque = ColorOpaque(mode);
+
   VDP1_LineData = saved;
-  return;
+  if(!opaque)
+   return;
  }
 
  for(i = 0; i < 4; i++)
@@ -584,46 +604,79 @@ void VDP1_Up_Quad(const uint16_t* cmd_data, const line_vertex* np, const uint32_
  if(abs(p[2].y - p[1].y) > dmax)
   dmax = abs(p[2].y - p[1].y);
 
- SetupEdge(&e0, &p[0], &p[3], dmax, gouraud);
- SetupEdge(&e1, &p[1], &p[2], dmax, gouraud);
+ SetupEdge(&Quad.e0, &p[0], &p[3], dmax, gouraud);
+ SetupEdge(&Quad.e1, &p[1], &p[2], dmax, gouraud);
 
- l0 = p[0];
- l1 = p[1];
+ Quad.l0 = p[0];
+ Quad.l1 = p[1];
  if(rows)
  {
   TexFn = VDP1_TexFetchTab[(mode >> 3) & 0x1F];
-  VileTex_Setup(&row, dmax + 1, rows[0], rows[1], row_size, 0);
-  l0.t = saved.p[0].t;
-  l1.t = saved.p[1].t;
+  VileTex_Setup(&Quad.row, dmax + 1, rows[0], rows[1], row_size, 0);
+  Quad.l0.t = VDP1_LineData.p[0].t;
+  Quad.l1.t = VDP1_LineData.p[1].t;
  }
 
- for(i = 0; i <= dmax && Budget > 0; i++)
- {
-  l0.x = e0.x;
-  l0.y = e0.y;
-  l1.x = e1.x;
-  l1.y = e1.y;
+ Quad.fn = LineTab[rows ? 2 : 1][CommandOp(mode)];
+ Quad.mode = mode;
+ Quad.gouraud = gouraud;
+ Quad.textured = (rows != NULL);
+ Quad.tex_base = tex_base;
+ Quad.lines = dmax + 1;
+ Quad.done = 0;
+ Quad.native_lines = VDP1_PrimData.iter + 1;
+ Quad.active = true;
+}
 
-  if(gouraud)
+/* Draws the quad up to the point that the native drawing has reached.
+ * native_left: how many lines the native drawing still has to draw. */
+void VDP1_Up_Advance(const int32_t native_left)
+{
+ line_data saved;
+ int32_t target;
+
+ if(!Quad.active)
+  return;
+
+ target = Quad.lines;
+ if(native_left > 0)
+  target = Quad.lines * (Quad.native_lines - native_left) / Quad.native_lines;
+
+ if(Quad.done >= target)
+  return;
+
+ saved = VDP1_LineData;
+
+ for(; Quad.done < target && Budget > 0; Quad.done++)
+ {
+  Quad.l0.x = Quad.e0.x;
+  Quad.l0.y = Quad.e0.y;
+  Quad.l1.x = Quad.e1.x;
+  Quad.l1.y = Quad.e1.y;
+
+  if(Quad.gouraud)
   {
-   l0.g = Gourauder_Current(&e0.g);
-   l1.g = Gourauder_Current(&e1.g);
+   Quad.l0.g = Gourauder_Current(&Quad.e0.g);
+   Quad.l1.g = Gourauder_Current(&Quad.e1.g);
   }
 
-  if(rows)
-   VDP1_LineData.tex_base = tex_base + VileTex_PreStep(&row);
+  if(Quad.textured)
+   VDP1_LineData.tex_base = Quad.tex_base + VileTex_PreStep(&Quad.row);
 
   Budget--;
-  fn(&l0, &l1, mode);
+  Quad.fn(&Quad.l0, &Quad.l1, Quad.mode);
 
-  StepEdge(&e0, gouraud);
-  StepEdge(&e1, gouraud);
+  StepEdge(&Quad.e0, Quad.gouraud);
+  StepEdge(&Quad.e1, Quad.gouraud);
  }
+
+ VDP1_LineData = saved;
 
  if(Budget <= 0)
   VDP1_UpStale[Which] = true;
 
- VDP1_LineData = saved;
+ if(native_left <= 0 || Budget <= 0)
+  Quad.active = false;
 }
 
 /* Draws each line of the command one block thick, as two lines side by side. */
@@ -634,6 +687,8 @@ void VDP1_Up_Line(const uint16_t* cmd_data)
  const unsigned num_lines = (cmd_data[0] & 0x1) ? 4 : 1;
  line_data saved;
  unsigned n, i;
+
+ Quad.active = false;
 
  if(!SetupCommand(mode))
   return;

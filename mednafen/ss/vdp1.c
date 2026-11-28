@@ -1673,6 +1673,9 @@ void VDP1_StateAction(StateMem* sm, const unsigned load, const bool data_only)
   VDP1_UpStale[1] = true;
   VDP1_Up_SetDraw(FBDrawWhich);
   VDP1_Up_StartDrawing();
+  /* 2x cannot finish a command that was half drawn when the state was saved. */
+  if(DrawingActive)
+   VDP1_UpStale[FBDrawWhich] = true;
 
   if(load < 0x00102500)
   {

@@ -220,6 +220,7 @@ void VDP1_Up_Sync(const unsigned which);
 void VDP1_Up_SetDraw(const unsigned which);
 void VDP1_Up_StartDrawing(void);
 void VDP1_Up_Quad(const uint16_t* cmd_data, const line_vertex* np, const uint32_t tex_base, const int32_t* rows, const int32_t row_size);
+void VDP1_Up_Advance(const int32_t native_left);
 void VDP1_Up_Line(const uint16_t* cmd_data);
 
 /* Writes a native framebuffer word to its 2x2 block in the 2x framebuffer. */

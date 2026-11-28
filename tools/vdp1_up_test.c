@@ -6,6 +6,8 @@
 
 enum
 {
+   TEXTURE = 0x8000,             /* VRAM address in words */
+   TEXTURE_SRCA = TEXTURE >> 2,
    RGB_OPAQUE = 0xC0 | (5 << 3), /* RGB texels, all drawn, no end codes */
    RED = 0x801F,
    BLUE = 0xFC00
@@ -100,6 +102,43 @@ static void test_mesh(void)
    backdrop = 0;
 }
 
+static void fill_texture(uint16_t texel)
+{
+   unsigned i;
+   for (i = 0; i < 64; i++)
+      VDP1_VRAM[TEXTURE + i] = texel;
+}
+
+/* A quad is drawn in step with the native one, because a game can swap the
+ * framebuffers or change the texture while the quad is half drawn. */
+static void test_in_step(void)
+{
+   /* 8x8 texels on 200x200 dots at 20,10 */
+   static const uint16_t sprite[0x10] = { 0x0001, 0, RGB_OPAQUE, 0, TEXTURE_SRCA, 0x0108,
+                                          20, 10, 0, 0, 219, 209 };
+   unsigned y, native = 0, up = 0, wrong = 0;
+
+   fill_texture(RED);
+   start(sprite);
+   while (DrawingActive && !native_dot(20, 90))
+      step();
+   check(DrawingActive, "in step: the sprite was not stopped half drawn");
+
+   for (y = 0; y < 256; y++)
+   {
+      native += native_dot(20, y) != 0;
+      up += (up_dot(40, y * 2) != 0) + (up_dot(40, y * 2 + 1) != 0);
+   }
+   /* The native line that VDP1 stopped in may not be drawn at 2x yet */
+   check(up <= native * 2 && up + 2 >= native * 2, "in step: 2x is not as far as the native drawing");
+
+   fill_texture(BLUE);
+   finish();
+   for (y = 10; y < 210; y++)
+      wrong += up_dot(40, y * 2) != native_dot(20, y) || up_dot(40, y * 2 + 1) != native_dot(20, y);
+   check(wrong <= 1, "in step: 2x has another texture than the native drawing");
+}
+
 int main(void)
 {
    VDP1_Init();
@@ -107,6 +146,7 @@ int main(void)
    VDP1_SetUpscale(true);
 
    test_mesh();
+   test_in_step();
 
    if (failures)
       return 1;
