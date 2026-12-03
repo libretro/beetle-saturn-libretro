@@ -9,6 +9,7 @@ enum
    TEXTURE = 0x8000,             /* VRAM address in words */
    TEXTURE_SRCA = TEXTURE >> 2,
    RGB_OPAQUE = 0xC0 | (5 << 3), /* RGB texels, all drawn, no end codes */
+   HIGH_SPEED_SHRINK = 0x1000,
    RED = 0x801F,
    BLUE = 0xFC00
 };
@@ -109,6 +110,14 @@ static void fill_texture(uint16_t texel)
       VDP1_VRAM[TEXTURE + i] = texel;
 }
 
+/* 32x32 texels. Each one has its column in red and its row in green. */
+static void number_texture(void)
+{
+   unsigned i;
+   for (i = 0; i < 32 * 32; i++)
+      VDP1_VRAM[TEXTURE + i] = 0x8000 | i;
+}
+
 /* A quad is drawn in step with the native one, because a game can swap the
  * framebuffers or change the texture while the quad is half drawn. */
 static void test_in_step(void)
@@ -139,6 +148,59 @@ static void test_in_step(void)
    check(wrong <= 1, "in step: 2x has another texture than the native drawing");
 }
 
+/* The first and last column and row of number_texture() that a framebuffer shows. */
+struct texels { unsigned col[2], row[2], count; };
+
+static void add_texel(struct texels *t, uint16_t dot)
+{
+   const unsigned col = dot & 0x1F, row = (dot >> 5) & 0x1F;
+
+   if (!dot)
+      return;
+   if (!t->count || col < t->col[0]) t->col[0] = col;
+   if (!t->count || col > t->col[1]) t->col[1] = col;
+   if (!t->count || row < t->row[0]) t->row[0] = row;
+   if (!t->count || row > t->row[1]) t->row[1] = row;
+   t->count++;
+}
+
+/* A shrunk sprite shows no texel before the first or after the last that the
+ * native one shows. Games leave border texels there. */
+static void test_shrunk_texture(void)
+{
+   unsigned size, flip, shrink, x, y, wrong = 0, inside = 0;
+
+   number_texture();
+   for (size = 1; size < 32; size++)
+   for (flip = 0; flip < 4; flip++)
+   for (shrink = 0; shrink < 2; shrink++)
+   {
+      uint16_t sprite[0x10] = { 0x0001, 0, RGB_OPAQUE, 0, TEXTURE_SRCA, 0x0420, 8, 8 };
+      struct texels native = { { 0 } }, up = { { 0 } };
+
+      sprite[0x0] |= flip << 4;
+      sprite[0x2] |= shrink ? HIGH_SPEED_SHRINK : 0;
+      sprite[0xA] = 8 + size - 1;
+      sprite[0xB] = 8 + size - 1;
+      start(sprite);
+      finish();
+
+      for (y = 0; y < 96; y++)
+      for (x = 0; x < 96; x++)
+      {
+         add_texel(&up, up_dot(x, y));
+         if (!((x | y) & 1))
+            add_texel(&native, native_dot(x >> 1, y >> 1));
+      }
+      inside += native.count != 0 && (native.col[1] < 31 || native.col[0] > 0);
+      wrong += up.count != native.count * 4 ||
+               up.col[0] < native.col[0] || up.col[1] > native.col[1] ||
+               up.row[0] < native.row[0] || up.row[1] > native.row[1];
+   }
+   check(inside != 0, "shrunk texture: the native drawing shows the whole texture at every size");
+   check(!wrong, "shrunk texture: 2x shows texels the native drawing does not");
+}
+
 int main(void)
 {
    VDP1_Init();
@@ -147,6 +209,7 @@ int main(void)
 
    test_mesh();
    test_in_step();
+   test_shrunk_texture();
 
    if (failures)
       return 1;

@@ -86,6 +86,7 @@ static struct
  uint16_t mode;
  uint32_t tex_base;
  int32_t lines, done, native_lines;
+ int32_t row_lo, row_hi;	/* Range of texture rows that the native quad shows */
  up_line_fn fn;
  line_vertex l0, l1;
  up_edge e0, e1;
@@ -196,6 +197,14 @@ static INLINE bool DotMasked(const int32_t x, const int32_t y)
  return Clip.outside && x >= Clip.ux0 && x <= Clip.ux1 && y >= Clip.uy0 && y <= Clip.uy1;
 }
 
+/* Returns how many steps t has taken when the line reaches a dot. */
+static INLINE int32_t TexSteps(const VileTex* t, const int32_t dot)
+{
+ const int32_t error = t->error + dot * t->error_inc;
+
+ return (error < 0) ? 0 : (error / t->error_adj + 1);
+}
+
 /* Draws a dot if it is inside the clip area. A line that leaves the area does
  * not enter it again, so the macro then returns from DrawLineT. */
 #define UP_PLOT(px, py)								\
@@ -239,6 +248,7 @@ static MDFN_FORCE_INLINE void DrawLineT(line_vertex p0, line_vertex p1, const ui
  int32_t dx, dy, abs_dx, abs_dy, x_inc, y_inc, x, y;
  int32_t major_x, major_y, minor_x, minor_y, aa_x, aa_y;
  int32_t error, error_inc, error_adj, error_cmp;
+ int32_t tex_step = 0, tex_first = 0, tex_last = 0x7FFFFFFF;
  int32_t n, i;
 
  if((p0.x < Clip.x0 && p1.x < Clip.x0) || (p0.x > Clip.x1 && p1.x > Clip.x1) ||
@@ -272,21 +282,47 @@ static MDFN_FORCE_INLINE void DrawLineT(line_vertex p0, line_vertex p1, const ui
   const int32_t abs_dt = abs(p1.t - p0.t);
   const int32_t native_dx = abs_dx >> ShiftX;
   const int32_t native_dy = abs_dy >> 1;
+  const int32_t native_n = ((native_dx > native_dy) ? native_dx : native_dy) + 1;
+  const bool eos = (bool)(VDP1_FBCR & VDP1_FBCR_EOS);
 
   VDP1_LineData.ec_count = 2;
 
-  /* High speed shrink skips every other texel and ignores end codes if the
-   * native line is shorter than its texture. At 2x the texels are skipped only
-   * if the 2x line is shorter than the texture too. */
-  if((mode & 0x1000) && native_dx < abs_dt && native_dy < abs_dt)
+  /* High speed shrink skips every other texel and ignores end codes if the line
+   * is shorter than its texture. At 2x a line that fits all texels keeps them. */
+  if((mode & 0x1000) && native_n <= abs_dt)
    VDP1_LineData.ec_count = 0x7FFFFFFF;
 
   if((mode & 0x1000) && (n - 1) < abs_dt)
-   VileTex_Setup(&t, n, p0.t >> 1, p1.t >> 1, 2, (bool)(VDP1_FBCR & VDP1_FBCR_EOS));
+   VileTex_Setup(&t, n, p0.t >> 1, p1.t >> 1, 2, eos);
   else
    VileTex_Setup(&t, n, p0.t, p1.t, 1, 0);
 
   texel = TexFn(VileTex_Current(&t));
+
+  /* When the native drawing shrinks a texture, it skips texels at both ends.
+   * Games leave border texels there that are not meant to be seen, so the 2x
+   * line stays between the first and the last texel that the native line shows. */
+  if(native_n <= abs_dt)
+  {
+   VileTex nt;
+
+   if(mode & 0x1000)
+    VileTex_Setup(&nt, native_n, p0.t >> 1, p1.t >> 1, 2, eos);
+   else
+    VileTex_Setup(&nt, native_n, p0.t, p1.t, 1, 0);
+
+   tex_first = (nt.t + nt.tinc * TexSteps(&nt, 0) - t.t) / t.tinc;
+   tex_last = (nt.t + nt.tinc * TexSteps(&nt, native_n - 1) - t.t) / t.tinc;
+
+   /* The texels before the first are still read, because their end codes count. */
+   for(i = 1; i <= tex_first; i++)
+   {
+    texel = TexFn(t.t + i * t.tinc);
+
+    if(!(mode & 0x80) && VDP1_LineData.ec_count <= 0)
+     return;
+   }
+  }
  }
 
  if(abs_dy > abs_dx)
@@ -332,7 +368,13 @@ static MDFN_FORCE_INLINE void DrawLineT(line_vertex p0, line_vertex p1, const ui
   {
    while(VileTex_IncPending(&t))
    {
-    texel = TexFn(VileTex_DoPendingInc(&t));
+    const int32_t tex = VileTex_DoPendingInc(&t);
+
+    tex_step++;
+    if(tex_step <= tex_first || tex_step > tex_last)
+     continue;
+
+    texel = TexFn(tex);
 
     if(!(mode & 0x80) && VDP1_LineData.ec_count <= 0)
      return;
@@ -609,10 +651,19 @@ void VDP1_Up_Quad(const uint16_t* cmd_data, const line_vertex* np, const uint32_
 
  Quad.l0 = p[0];
  Quad.l1 = p[1];
+ Quad.native_lines = VDP1_PrimData.iter + 1;
  if(rows)
  {
+  VileTex native;
+  int32_t first, last;
+
   TexFn = VDP1_TexFetchTab[(mode >> 3) & 0x1F];
   VileTex_Setup(&Quad.row, dmax + 1, rows[0], rows[1], row_size, 0);
+  VileTex_Setup(&native, Quad.native_lines, rows[0], rows[1], row_size, 0);
+  first = native.t + native.tinc * TexSteps(&native, 0);
+  last = native.t + native.tinc * TexSteps(&native, Quad.native_lines - 1);
+  Quad.row_lo = (first < last) ? first : last;
+  Quad.row_hi = (first < last) ? last : first;
   Quad.l0.t = VDP1_LineData.p[0].t;
   Quad.l1.t = VDP1_LineData.p[1].t;
  }
@@ -624,7 +675,6 @@ void VDP1_Up_Quad(const uint16_t* cmd_data, const line_vertex* np, const uint32_
  Quad.tex_base = tex_base;
  Quad.lines = dmax + 1;
  Quad.done = 0;
- Quad.native_lines = VDP1_PrimData.iter + 1;
  Quad.active = true;
 }
 
@@ -661,7 +711,15 @@ void VDP1_Up_Advance(const int32_t native_left)
   }
 
   if(Quad.textured)
-   VDP1_LineData.tex_base = Quad.tex_base + VileTex_PreStep(&Quad.row);
+  {
+   int32_t row = VileTex_PreStep(&Quad.row);
+
+   if(row < Quad.row_lo)
+    row = Quad.row_lo;
+   if(row > Quad.row_hi)
+    row = Quad.row_hi;
+   VDP1_LineData.tex_base = Quad.tex_base + row;
+  }
 
   Budget--;
   Quad.fn(&Quad.l0, &Quad.l1, Quad.mode);
