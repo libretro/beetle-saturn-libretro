@@ -201,6 +201,38 @@ static void test_shrunk_texture(void)
    check(!wrong, "shrunk texture: 2x shows texels the native drawing does not");
 }
 
+/* All the lines of a flat quad cover one another, so the two rows or the two
+ * columns of its blocks have to show the same texels. */
+static void test_flat_quad(void)
+{
+   /* The corners cross: C is at the same end as A, and D at the same end as B */
+   static const uint16_t row[0x10] = { 0x0002, 0, RGB_OPAQUE, 0, TEXTURE_SRCA, 0x0420,
+                                       20, 30, 83, 30, 25, 30, 78, 30 };
+   static const uint16_t column[0x10] = { 0x0002, 0, RGB_OPAQUE, 0, TEXTURE_SRCA, 0x0420,
+                                          30, 20, 30, 83, 30, 25, 30, 78 };
+   unsigned i, drawn = 0, wrong = 0;
+
+   number_texture();
+   start(row);
+   finish();
+   for (i = 0; i < 256; i++)
+   {
+      drawn += up_dot(i, 60) != 0;
+      wrong += up_dot(i, 60) != up_dot(i, 61) || up_dot(i, 59) || up_dot(i, 62);
+   }
+   check(drawn == 128 && !wrong, "flat quad: the two rows of a flat sprite differ");
+
+   drawn = wrong = 0;
+   start(column);
+   finish();
+   for (i = 0; i < 256; i++)
+   {
+      drawn += up_dot(60, i) != 0;
+      wrong += up_dot(60, i) != up_dot(61, i) || up_dot(59, i) || up_dot(62, i);
+   }
+   check(drawn == 128 && !wrong, "flat quad: the two columns of a flat sprite differ");
+}
+
 int main(void)
 {
    VDP1_Init();
@@ -210,6 +242,7 @@ int main(void)
    test_mesh();
    test_in_step();
    test_shrunk_texture();
+   test_flat_quad();
 
    if (failures)
       return 1;

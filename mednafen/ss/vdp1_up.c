@@ -86,6 +86,7 @@ static struct
  uint16_t mode;
  uint32_t tex_base;
  int32_t lines, done, native_lines;
+ bool flat_x, flat_y;		/* The quad is one native dot wide, or one high */
  int32_t row_lo, row_hi;	/* Range of texture rows that the native quad shows */
  up_line_fn fn;
  line_vertex l0, l1;
@@ -512,6 +513,11 @@ static void ExpandQuad(line_vertex* p)
  const int32_t sum_y = p[0].y + p[1].y + p[2].y + p[3].y;
  int i;
 
+ /* All the lines of a flat quad cover one another, even if its corners cross.
+  * VDP1_Up_Advance() draws each line twice, so that it fills its blocks. */
+ Quad.flat_y = p[0].y == p[1].y && p[0].y == p[2].y && p[0].y == p[3].y;
+ Quad.flat_x = !Quad.flat_y && ShiftX && p[0].x == p[1].x && p[0].x == p[2].x && p[0].x == p[3].x;
+
  for(i = 0; i < 4; i++)
  {
   const bool right = (i == 1 || i == 2);
@@ -539,6 +545,11 @@ static void ExpandQuad(line_vertex* p)
    ox = (p[i].x * 4 > sum_x) || (p[i].x * 4 == sum_x && right);
    oy = (p[i].y * 4 > sum_y) || (p[i].y * 4 == sum_y && bottom);
   }
+
+  if(Quad.flat_x)
+   ox = 0;
+  if(Quad.flat_y)
+   oy = 0;
 
   p[i].x = ShiftX ? (p[i].x * 2 + ox) : p[i].x;
   p[i].y = p[i].y * 2 + oy;
@@ -723,6 +734,15 @@ void VDP1_Up_Advance(const int32_t native_left)
 
   Budget--;
   Quad.fn(&Quad.l0, &Quad.l1, Quad.mode);
+
+  if(Quad.flat_x || Quad.flat_y)
+  {
+   Quad.l0.x += Quad.flat_x;
+   Quad.l0.y += Quad.flat_y;
+   Quad.l1.x += Quad.flat_x;
+   Quad.l1.y += Quad.flat_y;
+   Quad.fn(&Quad.l0, &Quad.l1, Quad.mode);
+  }
 
   StepEdge(&Quad.e0, Quad.gouraud);
   StepEdge(&Quad.e1, Quad.gouraud);
