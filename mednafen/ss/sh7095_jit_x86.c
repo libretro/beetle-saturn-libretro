@@ -1495,6 +1495,16 @@ static bool compile_body(uint32_t instr)
 #define BLK_MAX_INSTR   24
 #define BLK_TABLE_BITS  15
 #define BLK_TABLE_SIZE  (1u << BLK_TABLE_BITS)
+/* The table is 4-way set associative: a block lives in one of the 4
+ * ways of the set its address hashes to.  A direct-mapped table under
+ * an xor-fold hash put hot blocks 256 KiB apart in the same slot; they
+ * evicted each other on every visit (600 recompiles each in a minute of
+ * the BIOS menu), and the recompiles filled the code segment until it
+ * was flushed wholesale, again and again. */
+#define BLK_WAYS        4
+#define BLK_SET_BITS    (BLK_TABLE_BITS - 2)
+#define BLK_SETS        (1u << BLK_SET_BITS)
+#define BLK_HASH_MUL    0x9E3779B1u
 
 typedef struct
 {
@@ -1515,22 +1525,48 @@ static LinkSite g_links[LINK_MAX];
 static unsigned g_nlinks;
 
 static Block g_blk[BLK_TABLE_SIZE];
+static uint8_t g_blk_victim[BLK_SETS];   /* next way to replace in each set once all are taken */
 static x86_codegen* g_blk_cg = NULL;     /* blocks' own code segment; flushed wholesale when full */
 #define BLK_CODE_BYTES ((size_t)32 << 20)
 static unsigned g_blk_max = BLK_MAX_INSTR;   /* SH2JIT_BLKMAX env overrides (diagnostic) */
 uint64_t SH2JIT_BlockStats[4];   /* entries, compiles, validations failed, uncompilable */
 
-static uint32_t blk_hash(uint32_t addr)
+/* First way of addr's set (multiplicative hash of the halfword index;
+ * emit_dynamic_link computes the same). */
+static uint32_t blk_set_base(uint32_t addr)
 {
- uint32_t h = addr >> 1;
- h ^= h >> BLK_TABLE_BITS; h ^= h >> (2 * BLK_TABLE_BITS);
- return h & (BLK_TABLE_SIZE - 1);
+ return (((addr >> 1) * BLK_HASH_MUL) >> (32 - BLK_SET_BITS)) * BLK_WAYS;
+}
+
+/* The way holding addr, compiled or marked uncompilable; NULL if none. */
+static Block* blk_lookup(uint32_t addr)
+{
+ Block* set = &g_blk[blk_set_base(addr)];
+ unsigned w;
+ for(w = 0; w < BLK_WAYS; w++)
+  if(set[w].addr == addr)
+   return &set[w];
+ return NULL;
+}
+
+/* A way to (re)use for addr: an empty one, else the set's next victim. */
+static Block* blk_claim(uint32_t addr)
+{
+ const uint32_t base = blk_set_base(addr);
+ Block* set = &g_blk[base];
+ unsigned w;
+ for(w = 0; w < BLK_WAYS; w++)
+  if(!set[w].addr)
+   return &set[w];
+ w = g_blk_victim[base / BLK_WAYS];
+ g_blk_victim[base / BLK_WAYS] = (uint8_t)((w + 1) & (BLK_WAYS - 1));
+ return &set[w];
 }
 
 static Block* find_block(uint32_t addr)
 {
- Block* b = &g_blk[blk_hash(addr)];
- return (b->addr == addr && b->code) ? b : NULL;
+ Block* b = blk_lookup(addr);
+ return (b && b->code) ? b : NULL;
 }
 
 /* Host pointer of a guest code word through the FastMap (static for the
@@ -1566,16 +1602,36 @@ static void emit_dynamic_link(x86_label* exit)
  x86_mov_rm(g_cg, EAX, M_Z(O(PC)));
  x86_alu_ri(g_cg, X86_SUB, EAX, 4);                  /* addr */
  x86_mov_rr(g_cg, EDX, EAX);
- /* blk_hash: h = addr >> 1; h ^= h >> BITS; h ^= h >> 2*BITS; h &= mask */
+ /* blk_set_base: ((addr >> 1) * MUL) >> (32 - SET_BITS), times the
+  * set's size in bytes, then the ways in order */
  x86_shift_ri(g_cg, X86_SHR, EDX, 1);
- x86_mov_rr(g_cg, ECX, EDX); x86_shift_ri(g_cg, X86_SHR, ECX, BLK_TABLE_BITS); x86_alu_rr(g_cg, X86_XOR, EDX, ECX);
- x86_mov_rr(g_cg, ECX, EDX); x86_shift_ri(g_cg, X86_SHR, ECX, 2 * BLK_TABLE_BITS); x86_alu_rr(g_cg, X86_XOR, EDX, ECX);
- x86_alu_ri(g_cg, X86_AND, EDX, BLK_TABLE_SIZE - 1);
+ x86_imul_ri(g_cg, EDX, EDX, (int32_t)BLK_HASH_MUL);
+ x86_shift_ri(g_cg, X86_SHR, EDX, 32 - BLK_SET_BITS);
  x86_mov_ri64(g_cg, X86_R8, (uint64_t)(uintptr_t)g_blk);
- x86_imul_ri(g_cg, EDX, EDX, (int32_t)sizeof(Block));
- x86_alu_rr64(g_cg, X86_ADD, X86_R8, EDX);           /* &g_blk[h] */
- x86_alu_rm(g_cg, X86_CMP, EAX, X86_R8, X86_NOIDX, 0, (int32_t)offsetof(Block, addr));
- x86_jcc(g_cg, X86_CC_NE, exit);
+ x86_imul_ri(g_cg, EDX, EDX, (int32_t)(sizeof(Block) * BLK_WAYS));
+ x86_alu_rr64(g_cg, X86_ADD, X86_R8, EDX);           /* &g_blk[set * BLK_WAYS] */
+ {
+  x86_label found; unsigned w;
+  x86_label_init(&found);
+  for(w = 0; w < BLK_WAYS; w++)
+  {
+   x86_alu_rm(g_cg, X86_CMP, EAX, X86_R8, X86_NOIDX, 0, (int32_t)(w * sizeof(Block) + offsetof(Block, addr)));
+   if(w + 1 < BLK_WAYS)
+   {
+    x86_label next; x86_label_init(&next);
+    x86_jcc(g_cg, X86_CC_NE, &next);
+    if(w) x86_alu_ri64(g_cg, X86_ADD, X86_R8, (int32_t)(w * sizeof(Block)));
+    x86_jmp(g_cg, &found);
+    x86_label_bind(g_cg, &next);
+   }
+   else
+   {
+    x86_jcc(g_cg, X86_CC_NE, exit);
+    x86_alu_ri64(g_cg, X86_ADD, X86_R8, (int32_t)(w * sizeof(Block)));
+   }
+  }
+  x86_label_bind(g_cg, &found);
+ }
  x86_mov_rm64(g_cg, EAX, X86_R8, X86_NOIDX, 0, (int32_t)offsetof(Block, chain_entry));
  x86_alu_rr64(g_cg, X86_OR, EAX, EAX);
  x86_jcc(g_cg, X86_CC_E, exit);
@@ -2209,11 +2265,13 @@ bool SH2JIT_RunBlock(struct SH7095* z)
  Block* b;
  uint32_t i;
  if((int32_t)addr < 0) return false;
- b = &g_blk[blk_hash(addr)];
+ b = blk_lookup(addr);
  SH2JIT_BlockStats[0]++;
- if(b->addr == addr && !b->code && b->nvalid == 1 && b->words[0] == w0 && guest_word(addr) == w0)
+ if(b && !b->code && b->nvalid == 1 && b->words[0] == w0 && guest_word(addr) == w0)
   return false;                                 /* known uncompilable here */
- if(b->addr == addr && b->code)
+ if(!b)
+  b = blk_claim(addr);
+ else if(b->code)
  {
   /* validate against memory (code may have been rewritten or reloaded) */
   for(i = 0; i < b->nvalid; i++)
@@ -2294,6 +2352,7 @@ bool SH2JIT_RunBlock(struct SH7095* z)
 void SH2JIT_InvalidateBlocks(void)
 {
  memset(g_blk, 0, sizeof g_blk);
+ memset(g_blk_victim, 0, sizeof g_blk_victim);
  g_nlinks = 0;
 }
 
