@@ -55,10 +55,12 @@ ever edited in this core.
   local and mapped, with short frontend reads.
 - `sh tools/mapped_readahead_test.sh` - the mapped read-ahead.
 - `sh tools/save_writer_test.sh` - the save writer.
-- `sh tools/idle_poll_test.sh GAME [FRAMES]` - the idle DMA polls
-  (ss.c, `SS_IdlePoll*`): built with and without them, the machine
-  state, picture, audio and every DMA poll's timing must be identical
-  with the SH-2 interpreter, the JIT and quantised interleave. Needs a
-  BIOS (`RUNNER_SYSDIR`) and content; a GAME that does not exist boots
-  the BIOS menu. Any change to the event list, the run loops or a DMA
-  unit's handler runs it.
+- `sh tools/sched_exactness_test.sh GAME [FRAMES]` - the scheduling
+  shortcuts in ss.c (idle DMA polls, the sound event outside the event
+  list): built with and without them
+  (`SS_SCHED_REFERENCE`), the machine state, picture, audio and the
+  schedule itself must be identical with the SH-2 interpreter, the JIT
+  and quantised interleave. Needs a BIOS (`RUNNER_SYSDIR`) and content;
+  a GAME that does not exist boots the BIOS menu. Any change to the
+  event list, the run loops, a DMA unit's handler or the sound event
+  runs it.

@@ -1404,44 +1404,50 @@ sscpu_timestamp_t next_event_ts;
  * disables idle DMA events (SH2_FastDMAEvents) and is left as is.
  * =================================================================== */
 enum { SS_IDLEPOLL_FIRST = SS_EVENT_SH2_M_DMA, SS_IDLEPOLL_COUNT = 3 };
-/* tools/idle_poll_test.sh builds with SS_IDLEPOLL_OFF: no unit ever
- * leaves the event list, which is Mednafen's own scheduling, and checks
- * the two builds give identical machine state. */
-#ifdef SS_IDLEPOLL_OFF
+/* tools/sched_exactness_test.sh builds with SS_SCHED_REFERENCE: no
+ * unit ever leaves the event list, which is Mednafen's own scheduling,
+ * and checks the two builds give identical machine state. */
+#ifdef SS_SCHED_REFERENCE
  #define SS_IDLEPOLL_ON 0
 #else
  #define SS_IDLEPOLL_ON 1
 #endif
-/* The test also builds with SS_IDLEPOLL_TRACE: every poll that does
+/* The test also builds with SS_SCHED_TRACE: every DMA poll that does
  * work (a DMA unit's handler at the stop it lands on, or an idle poll)
  * is hashed in order as (unit, time, next time, the unit's own time
  * after it: DMA_Timestamp or SCU_DMA_TimeCounter), and the hash printed
- * at exit, so the two builds' poll timing is compared directly, not
- * only where a game makes it visible. */
-#ifdef SS_IDLEPOLL_TRACE
+ * at exit, so the two builds' timing is compared directly, not only
+ * where a game makes it visible. */
+#ifdef SS_SCHED_TRACE
 #include <stdlib.h>
-static uint64_t SS_IdlePollTraceHash = 14695981039346656037ULL;
-static uint64_t SS_IdlePollTraceCount;
-static void SS_IdlePollTraceDump(void)
+static uint64_t SS_SchedTraceHash = 14695981039346656037ULL;
+static uint64_t SS_SchedTraceCount;
+static void SS_SchedTraceDump(void)
 {
- printf("idlepoll trace %016llx polls %llu\n", (unsigned long long)SS_IdlePollTraceHash, (unsigned long long)SS_IdlePollTraceCount);
+ printf("sched trace %016llx entries %llu\n", (unsigned long long)SS_SchedTraceHash, (unsigned long long)SS_SchedTraceCount);
 }
-static void SS_IdlePollTraceAdd(unsigned i, sscpu_timestamp_t t, sscpu_timestamp_t nt)
+static void SS_SchedTraceAdd(unsigned i, sscpu_timestamp_t t, sscpu_timestamp_t nt, sscpu_timestamp_t own)
 {
- const uint32_t w[4] = { (uint32_t)i, (uint32_t)t, (uint32_t)nt,
-                         (uint32_t)((i < 2) ? CPU[i].DMA_Timestamp : SCU_DMA_TimeCounter) };
+ const uint32_t w[4] = { (uint32_t)i, (uint32_t)t, (uint32_t)nt, (uint32_t)own };
  const uint8_t* b = (const uint8_t*)w;
  unsigned k;
- if(!SS_IdlePollTraceCount)
-  atexit(SS_IdlePollTraceDump);
- SS_IdlePollTraceCount++;
+ if(!SS_SchedTraceCount)
+  atexit(SS_SchedTraceDump);
+ SS_SchedTraceCount++;
  for(k = 0; k < sizeof(w); k++)
-  SS_IdlePollTraceHash = (SS_IdlePollTraceHash ^ b[k]) * 1099511628211ULL;
+  SS_SchedTraceHash = (SS_SchedTraceHash ^ b[k]) * 1099511628211ULL;
 }
- #define SS_IDLEPOLL_TRACE_ADD(i, t, nt) SS_IdlePollTraceAdd((i), (t), (nt))
+ #define SS_IDLEPOLL_TRACE_ADD(i, t, nt) SS_SchedTraceAdd((i), (t), (nt), ((i) < 2) ? CPU[(i) & 1].DMA_Timestamp : SCU_DMA_TimeCounter)
 #else
  #define SS_IDLEPOLL_TRACE_ADD(i, t, nt) ((void)0)
 #endif
+
+/* The sound event (SOUND_Update) leaves the list the same way: it fires
+ * every 128 cycles at exactly +128 from its own time and is kept in
+ * SS_SoundNext, released at the first check at or after that time.
+ * Unlike a DMA poll it is not moved to the stop: it runs at its own
+ * time, in (time, index) order with the events (EventHandler). */
+static sscpu_timestamp_t SS_SoundNext = SS_EVENT_DISABLED_TS;
 /* The three units are events SH2_M_DMA, SH2_S_DMA, SCU_DMA, in that
  * order and adjacent: the merge in EventHandler relies on it. */
 typedef char SS_IdlePoll_ids_adjacent[(SS_EVENT_SH2_S_DMA == SS_EVENT_SH2_M_DMA + 1 && SS_EVENT_SCU_DMA == SS_EVENT_SH2_M_DMA + 2) ? 1 : -1];
@@ -1458,6 +1464,7 @@ static INLINE void SS_IdlePollRecalcCheckTS(void)
  if(SS_IdlePollNext[1] < m) m = SS_IdlePollNext[1];
  if(SS_IdlePollNext[2] < m) m = SS_IdlePollNext[2];
  SS_IdlePollMin = m;
+ if(SS_SoundNext < m) m = SS_SoundNext;
  /* next_event_ts == 0 (the exit sentinel) wins as before. */
  SS_EventCheckTS = (next_event_ts < m) ? next_event_ts : m;
 }
@@ -1466,8 +1473,17 @@ static INLINE void SS_IdlePollRecalcCheckTS(void)
 static void SS_IdlePollMaterialize(void)
 {
  unsigned i;
+ if(SS_SoundNext != SS_EVENT_DISABLED_TS)
+ {
+  events[SS_EVENT_SOUND].event_time = SS_SoundNext;
+  SS_SoundNext = SS_EVENT_DISABLED_TS;
+ }
  if(SS_IdlePollMin == SS_EVENT_DISABLED_TS)
+ {
+  next_event_ts = (Running > 0) ? FindNextEventTS() : 0;
+  SS_EventCheckTS = next_event_ts;
   return;
+ }
  for(i = 0; i < SS_IDLEPOLL_COUNT; i++)
  {
   if(SS_IdlePollNext[i] != SS_EVENT_DISABLED_TS)
@@ -1485,6 +1501,7 @@ static void SS_IdlePollMaterialize(void)
 static void SS_IdlePollReset(void)
 {
  SS_IdlePollNext[0] = SS_IdlePollNext[1] = SS_IdlePollNext[2] = SS_EVENT_DISABLED_TS;
+ SS_SoundNext = SS_EVENT_DISABLED_TS;
  SS_IdlePollRecalcCheckTS();
 }
 
@@ -1575,13 +1592,19 @@ static INLINE bool SS_EventCheck(const sscpu_timestamp_t timestamp)
 {
  if(MDFN_LIKELY(next_event_ts > timestamp))
  {
-  /* Running > 0 here: the exit sentinel makes next_event_ts 0. */
+  /* Running > 0 here: the exit sentinel makes next_event_ts 0.  Sound
+   * updates due before the stop come first, the idle polls land at the
+   * stop, and a sound update at the stop follows them (index order). */
+  while(SS_SoundNext < timestamp)
+   SS_SoundNext = SOUND_Update(SS_SoundNext);
   if(SS_IdlePollNext[0] <= timestamp)
    SS_IdlePollStep(0, timestamp);
   if(SS_IdlePollNext[1] <= timestamp)
    SS_IdlePollStep(1, timestamp);
   if(SS_IdlePollNext[2] <= timestamp)
    SS_IdlePollStep(2, timestamp);
+  if(SS_SoundNext == timestamp)
+   SS_SoundNext = SOUND_Update(SS_SoundNext);
   SS_IdlePollRecalcCheckTS();
   return Running > 0;
  }
@@ -1633,6 +1656,19 @@ extern uint32_t SH7095_BusLock;
 static sscpu_timestamp_t SH_DMA_EventHandler_M(sscpu_timestamp_t et) SH_DMA_EVENT_HANDLER_BODY(SH7095_M_DMA_Update, 0)
 static sscpu_timestamp_t SH_DMA_EventHandler_S(sscpu_timestamp_t et) SH_DMA_EVENT_HANDLER_BODY(SH7095_S_DMA_Update, 1)
 
+/* The sound event leaves the list whenever it fires from it. */
+static sscpu_timestamp_t SS_SoundEventHandler(sscpu_timestamp_t et)
+{
+ const sscpu_timestamp_t nt = SOUND_Update(et);
+
+ if(SS_IDLEPOLL_ON)
+ {
+  SS_SoundNext = nt;
+  return SS_EVENT_DISABLED_TS;
+ }
+ return nt;
+}
+
 static sscpu_timestamp_t SCU_DMA_EventHandler(sscpu_timestamp_t et)
 {
  const sscpu_timestamp_t nt = SCU_UpdateDMA(et);
@@ -1683,7 +1719,7 @@ void InitEvents(void)
 
  event_handlers[SS_EVENT_CDB] = CDB_Update;
 
- event_handlers[SS_EVENT_SOUND] = SOUND_Update;
+ event_handlers[SS_EVENT_SOUND] = SS_SoundEventHandler;
 
  event_handlers[SS_EVENT_CART] = CART_GetEventHandler();
 
@@ -1723,6 +1759,11 @@ void SS_SetEventNT(event_list_entry* e, const sscpu_timestamp_t next_timestamp)
   SS_IdlePollNext[ip] = SS_EVENT_DISABLED_TS;
   SS_IdlePollRecalcCheckTS();
  }
+ else if(MDFN_UNLIKELY(e == &events[SS_EVENT_SOUND]) && SS_SoundNext != SS_EVENT_DISABLED_TS)
+ {
+  SS_SoundNext = SS_EVENT_DISABLED_TS;
+  SS_IdlePollRecalcCheckTS();
+ }
 
  if(MDFN_UNLIKELY(Running <= 0))
   next_event_ts = 0;
@@ -1732,6 +1773,8 @@ void SS_SetEventNT(event_list_entry* e, const sscpu_timestamp_t next_timestamp)
   next_event_ts = next_timestamp;
 
  SS_EventCheckTS = (next_event_ts < SS_IdlePollMin) ? next_event_ts : SS_IdlePollMin;
+ if(SS_SoundNext < SS_EventCheckTS)
+  SS_EventCheckTS = SS_SoundNext;
 }
 
 /* EventHandler was static INLINE; promoted to TU-external in phase 7c
@@ -1749,56 +1792,61 @@ bool EventHandler(const sscpu_timestamp_t timestamp)
   return false;
  best_t = next_event_ts;
 
- /* Only idle polls due: run them in index order and go back. */
+ /* Only units outside the list due: SS_EventCheck runs them. */
  if(best_t > timestamp)
   return SS_EventCheck(timestamp);
 
+ /* Everything due at this stop in (time, index) order, as the event
+  * list alone would run it: events at their times, the sound update at
+  * its time with index SS_EVENT_SOUND, idle DMA polls at the stop (their
+  * event would fire, find SH7095_mem_timestamp == timestamp past it and
+  * re-fire there) with their own indices. */
  for(;;)
  {
-  unsigned best_i = SS_EVENT__SYNFIRST + 1;
+  sscpu_timestamp_t run_t = SS_EVENT_DISABLED_TS;
+  unsigned run_i = SS_EVENT__COUNT;
+  unsigned kind = 0;   /* 1 event, 2 sound, 3 idle poll */
 
-  if(best_t < timestamp)
+  if(best_t <= timestamp)
   {
-   /* Events due before the stop run first, in time order.  An idle
-    * poll due before the stop lands at the stop (its event would fire,
-    * find SH7095_mem_timestamp == timestamp past it and re-fire there),
-    * so it waits for these. */
+   unsigned best_i = SS_EVENT__SYNFIRST + 1;
    while(events[best_i].event_time != best_t)
     best_i++;
+   run_t = best_t;
+   run_i = best_i;
+   kind = 1;
   }
-  else
+  if(SS_SoundNext <= timestamp && (SS_SoundNext < run_t || (SS_SoundNext == run_t && SS_EVENT_SOUND < run_i)))
   {
-   /* At the stop: lowest index first, events and idle polls alike. */
+   run_t = SS_SoundNext;
+   run_i = SS_EVENT_SOUND;
+   kind = 2;
+  }
+  if(SS_IdlePollMin <= timestamp && timestamp <= run_t)
+  {
    unsigned i;
-   bool idle = false;
-
-   if(SS_IdlePollMin <= timestamp)
+   for(i = 0; i < SS_IDLEPOLL_COUNT; i++)
    {
-    for(i = 0; i < SS_IDLEPOLL_COUNT; i++)
+    if(SS_IdlePollNext[i] <= timestamp && (timestamp < run_t || SS_IDLEPOLL_FIRST + i < run_i))
     {
-     if(events[SS_IDLEPOLL_FIRST + i].event_time == timestamp)
-      break;
-     if(SS_IdlePollNext[i] <= timestamp)
-     {
-      SS_IdlePollStep(i, timestamp);
-      SS_IdlePollRecalcCheckTS();
-      idle = true;
-      break;
-     }
-    }
-    if(idle)
-    {
-     best_t = FindNextEventTS();   /* a full poll may have put its unit back */
-     continue;
+     run_t = timestamp;
+     run_i = i;
+     kind = 3;
+     break;
     }
    }
-   if(best_t > timestamp)
-    break;
-   while(events[best_i].event_time != best_t)
-    best_i++;
   }
-  events[best_i].event_time = event_handlers[best_i](best_t);
-  best_t = FindNextEventTS();
+
+  if(kind == 0)
+   break;
+  if(kind == 1)
+   events[run_i].event_time = event_handlers[run_i](run_t);
+  else if(kind == 2)
+   SS_SoundNext = SOUND_Update(SS_SoundNext);
+  else
+   SS_IdlePollStep(run_i, timestamp);
+  SS_IdlePollRecalcCheckTS();
+  best_t = FindNextEventTS();   /* a full poll may have put its unit back */
  }
 
  next_event_ts = (Running > 0) ? best_t : 0;
