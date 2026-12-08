@@ -63,11 +63,12 @@ ever edited in this core.
 - `sh tools/sched_exactness_test.sh GAME [FRAMES]` - the exact
   shortcuts: in ss.c the idle DMA polls and the sound event outside the
   event list, in scsp.inc the silent-slot path, in sh7095.inc the FRC
-  advanced several ticks at once: built with and without
-  them
+  advanced several ticks at once and the interpreter's inline
+  data-cache-hit reads: built with and without them
   (`SS_SCHED_REFERENCE`), the machine state, picture, audio and the
   schedule itself must be identical with the SH-2 interpreter, the JIT
   and quantised interleave. Needs a BIOS (`RUNNER_SYSDIR`) and content;
   a GAME that does not exist boots the BIOS menu. Any change to the
   event list, the run loops, a DMA unit's handler, the sound event or the
-  SCSP's per-sample loop runs it.
+  SCSP's per-sample loop, or the SH-2 data cache or its read handlers
+  runs it.

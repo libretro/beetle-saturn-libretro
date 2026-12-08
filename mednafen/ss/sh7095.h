@@ -175,6 +175,11 @@ struct SH7095
  MDFN_ALIGN(16) uint8_t CacheData[64][4][16];
 
  uint8_t Cache_LRU[64];
+ /* Region 0's read handlers are the plain cached ones (cache enabled,
+  * no cache-bypass hack, no slave call): the interpreter may serve a
+  * data-cache hit inline (SH7095_MemRead_CacheHit_*).  Derived in
+  * SH7095_RecalcMRWFP_0, not saved. */
+ uint8_t MemReadInlineHit;
  int32_t CCRC_Replace_OR[2];	// Cached cache var, calculated from the ID and OD bits of CCR in SetCCR()
  uint8_t CCRC_Replace_AND;	// Cached cache var, calculated from the TW bit of CCR in SetCCR()
  uint8_t CCR;	// Cache Enable	// Instruction Replacement Disable	// Data Replacement Disable	// Two-Way Mode	// Cache Purge	//	//

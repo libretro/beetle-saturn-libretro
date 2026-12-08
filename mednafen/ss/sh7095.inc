@@ -263,6 +263,11 @@ static void SH7095_RecalcMRWFP_0(SH7095* z)
  }
  #undef MAHL_
  #undef MAHL
+
+ if(z == &CPU[0])
+  z->MemReadInlineHit = (z->CCR & SH7095_CCR_CE) && !z->EIC_Setting && !z->CBH_Setting;
+ else
+  z->MemReadInlineHit = (z->CCR & SH7095_CCR_CE) && !(!z->EIC_Setting && z->CBH_Setting);
 }
 
 static void SH7095_RecalcMRWFP_1_7(SH7095* z)
@@ -4919,12 +4924,45 @@ do {                                                                            
   else                    { if(which) ExtBusWrite_NI_w1_SP0_u32(A, V); else ExtBusWrite_NI_w0_SP0_u32(A, V); }      \
 } while(0)
 
+/* A data read that hits the data cache in region 0, served without the
+ * call through MRFP*: exactly what C_MemReadRT_w*_nf_cf_u*_r0_e1_i0/im1
+ * do on a hit (MemRead, IsInstr <= 0): MA_until, the tag match, the LRU
+ * update, the data.  Anything else -- another region, a misaligned
+ * address, a miss, the cache-bypass hack or slave-call variants -- goes
+ * to the handler, which redoes the MA_until max (idempotent). */
+#define SH7095_DEFINE_MEMREAD_CACHEHIT(T, bits)                                          \
+static FORCE_INLINE bool SH7095_MemRead_CacheHit_u##bits(SH7095* z, const uint32_t A, T* v) \
+{                                                                                        \
+ uint32_t cset;                                                                          \
+ int way;                                                                                \
+ if(((A >> 29) | (A & (sizeof(T) - 1))) || !z->MemReadInlineHit)                        \
+  return false;                                                                          \
+ cset = (A >> 4) & 0x3F;                                                                 \
+ way = SH7095_Cache_FindWay(z->CacheTags[cset], A & (0x7FFFF << 10));                   \
+ if(way < 0)                                                                             \
+  return false;                                                                          \
+ if((z->timestamp + 1) > z->MA_until) z->MA_until = (z->timestamp + 1);                 \
+ z->Cache_LRU[cset] = (z->Cache_LRU[cset] & LRU_Update_Tab[way].AND) | LRU_Update_Tab[way].OR; \
+ *v = *(T*)&z->CacheData[cset][way][NE32ASU8_IDX_ADJ(T, A & 0x0F)];                      \
+ return true;                                                                            \
+}
+SH7095_DEFINE_MEMREAD_CACHEHIT(uint8_t, 8)
+SH7095_DEFINE_MEMREAD_CACHEHIT(uint16_t, 16)
+SH7095_DEFINE_MEMREAD_CACHEHIT(uint32_t, 32)
+#undef SH7095_DEFINE_MEMREAD_CACHEHIT
+
+#ifdef SS_SCHED_REFERENCE   /* tools/sched_exactness_test.sh: every read through the handlers */
+ #define SH7095_MEMREAD_HIT(bits, a, v) false
+#else
+ #define SH7095_MEMREAD_HIT(bits, a, v) SH7095_MemRead_CacheHit_u##bits(z, (a), (v))
+#endif
+
 #define MemReadInstr(A, outval) { outval = (z->MRFPI[(A) >> 29](A)); }
-#define MemRead8(A, outval) { outval = (z->MRFP8[(A) >> 29](A)); }
-#define MemRead16(A, outval) { outval = (z->MRFP16[(A) >> 29](A)); }
-#define MemRead32(A, outval) { outval = (z->MRFP32[(A) >> 29](A)); }
-#define MemRead16_I(A, outval) { outval = (z->MRFP16_I[(A) >> 29](A)); }
-#define MemRead32_I(A, outval) { outval = (z->MRFP32_I[(A) >> 29](A)); }
+#define MemRead8(A, outval) { const uint32_t mr_a_ = (A); uint8_t mr_v_; if(SH7095_MEMREAD_HIT(8, mr_a_, &mr_v_)) outval = mr_v_; else outval = (z->MRFP8[mr_a_ >> 29](mr_a_)); }
+#define MemRead16(A, outval) { const uint32_t mr_a_ = (A); uint16_t mr_v_; if(SH7095_MEMREAD_HIT(16, mr_a_, &mr_v_)) outval = mr_v_; else outval = (z->MRFP16[mr_a_ >> 29](mr_a_)); }
+#define MemRead32(A, outval) { const uint32_t mr_a_ = (A); uint32_t mr_v_; if(SH7095_MEMREAD_HIT(32, mr_a_, &mr_v_)) outval = mr_v_; else outval = (z->MRFP32[mr_a_ >> 29](mr_a_)); }
+#define MemRead16_I(A, outval) { const uint32_t mr_a_ = (A); uint16_t mr_v_; if(SH7095_MEMREAD_HIT(16, mr_a_, &mr_v_)) outval = mr_v_; else outval = (z->MRFP16_I[mr_a_ >> 29](mr_a_)); }
+#define MemRead32_I(A, outval) { const uint32_t mr_a_ = (A); uint32_t mr_v_; if(SH7095_MEMREAD_HIT(32, mr_a_, &mr_v_)) outval = mr_v_; else outval = (z->MRFP32_I[mr_a_ >> 29](mr_a_)); }
 
 #define MemWrite8(A, V) z->MWFP8[(A) >> 29]((A), (V));
 #define MemWrite16(A, V) z->MWFP16[(A) >> 29]((A), (V));
