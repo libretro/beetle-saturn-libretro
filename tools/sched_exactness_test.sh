@@ -6,8 +6,9 @@
 # Some work is done differently from Mednafen while giving the same
 # result: ss.c runs idle SH-2 and SCU DMA polls and the sound event
 # outside the event list without stopping the CPUs (SS_IdlePoll*,
-# SS_SoundNext), and the SCSP gives silent slots a short path
-# (SilentSlots in scsp.inc).  This builds the core twice -- as is, and with SS_SCHED_REFERENCE, which is
+# SS_SoundNext), the SCSP gives silent slots a short path (SilentSlots
+# in scsp.inc), and the SH-2 FRT advances its counter several ticks at
+# once (SH7095_FRT_ClockFRCN in sh7095.inc).  This builds the core twice -- as is, and with SS_SCHED_REFERENCE, which is
 # Mednafen's own scheduling -- and runs GAME for FRAMES frames (default
 # 3600) through tools/headless_runner.c with the SH-2 interpreter, the
 # SH-2 JIT, and quantised interleave.  The whole machine state every 60

@@ -62,7 +62,8 @@ ever edited in this core.
   Any change to sh7095_jit_x86.c or to code the JIT calls runs it.
 - `sh tools/sched_exactness_test.sh GAME [FRAMES]` - the exact
   shortcuts: in ss.c the idle DMA polls and the sound event outside the
-  event list, in scsp.inc the silent-slot path: built with and without
+  event list, in scsp.inc the silent-slot path, in sh7095.inc the FRC
+  advanced several ticks at once: built with and without
   them
   (`SS_SCHED_REFERENCE`), the machine state, picture, audio and the
   schedule itself must be identical with the SH-2 interpreter, the JIT

@@ -878,6 +878,45 @@ static INLINE void SH7095_FRT_ClockFRC(SH7095* z)
  SH7095_FRT_CheckOCR(z);
 }
 
+/* n ticks of SH7095_FRT_ClockFRC at once.  A tick does anything besides
+ * FRC++ only when the new FRC is 0 (overflow), OCRA or OCRB, so jump
+ * straight to the next such value, give it that tick's effects exactly
+ * as SH7095_FRT_ClockFRC does (overflow, then the compare matches,
+ * including the OCRA clear), and go on from there.  The FRC counts
+ * every 8, 32 or 128 cycles, so tick by tick this was a loop of tens of
+ * iterations at every FRT/WDT update. */
+static INLINE void SH7095_FRT_ClockFRCN(SH7095* z, uint32_t n)
+{
+ while(n)
+ {
+  const uint32_t frc = z->FRT.FRC;
+  uint32_t d = 0x10000 - frc;                              /* ticks to the wrap to 0 */
+  const uint32_t da = ((uint32_t)(z->FRT.OCR[0] - frc - 1) & 0xFFFF) + 1;
+  const uint32_t db = ((uint32_t)(z->FRT.OCR[1] - frc - 1) & 0xFFFF) + 1;
+  if(da < d) d = da;
+  if(db < d) d = db;
+
+  if(n < d)
+  {
+   z->FRT.FRC = (uint16_t)(frc + n);
+   return;
+  }
+
+  z->FRT.FRC = (uint16_t)(frc + d);
+  n -= d;
+  if(!z->FRT.FRC)
+  {
+   if(!(z->FRT.FTCSR & 0x02))
+   {
+    z->FRT.FTCSR |= 0x02;	// OVF
+    z->FRT.FTCSRM |= 0x02;
+    SH7095_RecalcPendingIntPEX(z);
+   }
+  }
+  SH7095_FRT_CheckOCR(z);
+ }
+}
+
 static const uint8_t wdt_cstab[8] = { 1, /**/ 6, 7, 8, 9, 10, /**/ 12, 13 };
 
 //
@@ -936,10 +975,12 @@ static void SH7095_FRT_WDT_Update(SH7095* z)
   const uint32_t frt_clockshift = 3 + ((z->FRT.TCR & 0x3) << 1);	// /8, /32, /128, count at falling edge
   uint32_t divided_clocks = (z->FRT_WDT_ClockDivider >> frt_clockshift) - (PreAddCD >> frt_clockshift);
 
-  while(divided_clocks-- > 0)
-  {
+#ifndef SS_SCHED_REFERENCE
+  SH7095_FRT_ClockFRCN(z, divided_clocks);
+#else
+  while(divided_clocks-- > 0)   /* tools/sched_exactness_test.sh: tick by tick */
    SH7095_FRT_ClockFRC(z);
-  }
+#endif
  }
 
  // z->WDT:
