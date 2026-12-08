@@ -81,7 +81,8 @@ extern uint8_t SH2JIT_Pure[65536];
 extern uint8_t SH2JIT_OpID[65536];
 
 /* master/slave = &CPU[0]/&CPU[1], mem_ts = &SH7095_mem_timestamp,
- * next_event_ts = &next_event_ts: the loop state the dispatch stub reads. */
+ * next_event_ts = &SS_EventCheckTS: the deadline the dispatch stub exits at
+ * (real events and idle DMA polls; ss.c). */
 void SH2JIT_Init(struct SH7095* master, struct SH7095* slave, int32_t* mem_ts, const int32_t* next_event_ts, int32_t quantum);
 
 /* Run a chain of master instructions from the current Pipe_ID: at least
@@ -98,7 +99,7 @@ extern uint64_t SH2JIT_BlockStats[4];   /* entries, compiles, validation misses,
 /* Make every chain exit after one instruction (SH2JIT_VERIFY builds). */
 void SH2JIT_SetSingleStep(bool on);
 
-/* ss.c: SH2JIT_Init with this TU's CPU[1], SH7095_mem_timestamp, next_event_ts. */
+/* ss.c: SH2JIT_Init with this TU's CPU[1], SH7095_mem_timestamp, SS_EventCheckTS. */
 void SS_SH2JIT_Init(void);
 
 /* Diagnostics (SH2JIT_COUNT builds): native instructions, chain entries, fallbacks. */

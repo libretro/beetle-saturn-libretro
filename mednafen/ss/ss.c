@@ -1053,6 +1053,11 @@ static INLINE void BusRW_DB_CS3_u32_W1(const uint32_t A, uint32_t* DB)
 int32_t SH7095_M_DMA_Update(int32_t et) { return SH7095_DMA_Update(&CPU[0], et); }
 int32_t SH7095_S_DMA_Update(int32_t et) { return SH7095_DMA_Update(&CPU[1], et); }
 
+/* Idle DMA polls (defined with the event list, below). */
+static void SS_IdlePollMaterialize(void);
+static INLINE void SS_IdlePollRecalcCheckTS(void);
+static INLINE bool SS_EventCheck(const sscpu_timestamp_t timestamp);
+
 /* ForceEventUpdates stays in ss.c -- the first loop dispatches into
  * SH7095_ForceInternalEventUpdates(&CPU[c]), which is an SH7095 class method
  * and not yet a C-callable wrapper.  After the SH7095 class -> struct
@@ -1064,6 +1069,9 @@ static void ForceEventUpdates(const sscpu_timestamp_t timestamp)
 {
  unsigned c;
  unsigned evnum;
+ /* The idle DMA units go back into the event list first, so each one's
+  * handler runs here exactly as in a build without idle polls. */
+ SS_IdlePollMaterialize();
  for(c = 0; c < 2; c++)
   SH7095_ForceInternalEventUpdates(&CPU[c]);
 
@@ -1074,6 +1082,7 @@ static void ForceEventUpdates(const sscpu_timestamp_t timestamp)
  }
 
  next_event_ts = (Running > 0) ? FindNextEventTS() : 0;
+ SS_IdlePollRecalcCheckTS();
 }
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -1116,8 +1125,8 @@ static NO_INLINE MDFN_HOT int32_t RunLoop_ICache(EmulateSpecStruct* espec)
      eff_ts = SH7095_mem_timestamp;
     else
      SH7095_mem_timestamp = eff_ts;
-   } while(MDFN_LIKELY(eff_ts < next_event_ts));
-  } while(MDFN_LIKELY(EventHandler(eff_ts)));
+   } while(MDFN_LIKELY(eff_ts < SS_EventCheckTS));
+  } while(MDFN_LIKELY(SS_EventCheck(eff_ts)));
  } while(MDFN_LIKELY(Running != 0));
 
  return eff_ts;
@@ -1161,20 +1170,20 @@ static NO_INLINE MDFN_HOT int32_t RunLoop_NoICache(EmulateSpecStruct* espec)
      eff_ts = SH7095_mem_timestamp;
     else
      SH7095_mem_timestamp = eff_ts;
-   } while(MDFN_LIKELY(eff_ts < next_event_ts));
-  } while(MDFN_LIKELY(EventHandler(eff_ts)));
+   } while(MDFN_LIKELY(eff_ts < SS_EventCheckTS));
+  } while(MDFN_LIKELY(SS_EventCheck(eff_ts)));
  } while(MDFN_LIKELY(Running != 0));
 
  return eff_ts;
 }
 
-/* JIT setup with the loop state it reads (CPU[] and next_event_ts are
- * this TU's). */
-extern sscpu_timestamp_t next_event_ts;   /* defined further down in this TU */
+/* JIT setup with the loop state it reads (CPU[] and SS_EventCheckTS are
+ * this TU's).  The JIT exits at SS_EventCheckTS, the same deadline the C
+ * loops test: real events and the idle DMA polls (see SS_IdlePoll*). */
 void SS_SH2JIT_Init(void)
 {
  SH2_InterleaveQuantum = setting_sh2_interleave;
- SH2JIT_Init(&CPU[0], &CPU[1], &SH7095_mem_timestamp, &next_event_ts, SH2_InterleaveQuantum);
+ SH2JIT_Init(&CPU[0], &CPU[1], &SH7095_mem_timestamp, &SS_EventCheckTS, SH2_InterleaveQuantum);
 }
 
 /* Same loop with the master on the instruction JIT. */
@@ -1216,8 +1225,8 @@ static NO_INLINE MDFN_HOT int32_t RunLoop_NoICache_JIT(EmulateSpecStruct* espec)
      eff_ts = SH7095_mem_timestamp;
     else
      SH7095_mem_timestamp = eff_ts;
-   } while(MDFN_LIKELY(eff_ts < next_event_ts));
-  } while(MDFN_LIKELY(EventHandler(eff_ts)));
+   } while(MDFN_LIKELY(eff_ts < SS_EventCheckTS));
+  } while(MDFN_LIKELY(SS_EventCheck(eff_ts)));
  } while(MDFN_LIKELY(Running != 0));
 
  return eff_ts;
@@ -1354,6 +1363,231 @@ __attribute__((aligned(16))) event_list_entry events[SS_EVENT__SIMD_COUNT];
 ss_event_handler event_handlers[SS_EVENT__COUNT];
 sscpu_timestamp_t next_event_ts;
 
+/* ===================================================================
+ * Idle DMA polls without CPU stops
+ *
+ * In exact interleave mode Mednafen polls the master SH-2 DMAC, the
+ * slave SH-2 DMAC and the SCU DMA every 128/128/127 cycles even when
+ * no transfer is running.  Each poll is an event: the SH-2s leave
+ * their run loop, the event list is searched twice (the poll first
+ * fires at its scheduled time, finds the CPU past it and re-fires at
+ * the stop's timestamp), and the device update runs.  Those are most
+ * of the stops in a frame (over 11,000 of about 11,600 in a typical
+ * game), and an idle poll only moves a few timestamps:
+ *
+ *   SH-2 DMAC: DMA_Timestamp = max(DMA_Timestamp, t - 128), or t while
+ *              externally halted; next poll t + 32/128, or t + 1 while
+ *              the bus is locked (TAS).  Its burst check and pending-
+ *              interrupt recalculation change nothing while no channel
+ *              can run (verified: identical state and picture hashes
+ *              every 60 frames with them skipped).
+ *   SCU DMA:   TimeCounter = max(TimeCounter, min(RunUntil, t));
+ *              RunUntil = t + 127; next poll RunUntil.
+ *
+ * where t is the stop at which the poll lands: the first event check
+ * (master instruction end, or CheckEventsByMemTS) at or after the
+ * poll's due time.  So an idle unit leaves the event list and its
+ * poll is kept here: SS_EventCheckTS = min(next_event_ts, idle polls)
+ * is what the run loops, CheckEventsByMemTS and the JIT test, so the
+ * polls still land on exactly the same checks, and EventHandler runs
+ * them in the same order as the event list would: after every event
+ * due before t, then by event index among those due at t.  A check
+ * that finds only idle polls due runs them and goes straight back.
+ *
+ * A unit leaves the list only from its own handler, after a full
+ * update found it idle; any SS_SetEventNT on its event (a transfer
+ * started, a CPU switched on or off, a halt re-arm) puts it back.
+ * ForceEventUpdates and RebaseTS put every unit back first, so
+ * between frames (savestates included) the event list is exactly
+ * what it would be without this, and the polls stay as Mednafen
+ * times them: identical machine state.  Quantised interleave already
+ * disables idle DMA events (SH2_FastDMAEvents) and is left as is.
+ * =================================================================== */
+enum { SS_IDLEPOLL_FIRST = SS_EVENT_SH2_M_DMA, SS_IDLEPOLL_COUNT = 3 };
+/* tools/idle_poll_test.sh builds with SS_IDLEPOLL_OFF: no unit ever
+ * leaves the event list, which is Mednafen's own scheduling, and checks
+ * the two builds give identical machine state. */
+#ifdef SS_IDLEPOLL_OFF
+ #define SS_IDLEPOLL_ON 0
+#else
+ #define SS_IDLEPOLL_ON 1
+#endif
+/* The test also builds with SS_IDLEPOLL_TRACE: every poll that does
+ * work (a DMA unit's handler at the stop it lands on, or an idle poll)
+ * is hashed in order as (unit, time, next time, the unit's own time
+ * after it: DMA_Timestamp or SCU_DMA_TimeCounter), and the hash printed
+ * at exit, so the two builds' poll timing is compared directly, not
+ * only where a game makes it visible. */
+#ifdef SS_IDLEPOLL_TRACE
+#include <stdlib.h>
+static uint64_t SS_IdlePollTraceHash = 14695981039346656037ULL;
+static uint64_t SS_IdlePollTraceCount;
+static void SS_IdlePollTraceDump(void)
+{
+ printf("idlepoll trace %016llx polls %llu\n", (unsigned long long)SS_IdlePollTraceHash, (unsigned long long)SS_IdlePollTraceCount);
+}
+static void SS_IdlePollTraceAdd(unsigned i, sscpu_timestamp_t t, sscpu_timestamp_t nt)
+{
+ const uint32_t w[4] = { (uint32_t)i, (uint32_t)t, (uint32_t)nt,
+                         (uint32_t)((i < 2) ? CPU[i].DMA_Timestamp : SCU_DMA_TimeCounter) };
+ const uint8_t* b = (const uint8_t*)w;
+ unsigned k;
+ if(!SS_IdlePollTraceCount)
+  atexit(SS_IdlePollTraceDump);
+ SS_IdlePollTraceCount++;
+ for(k = 0; k < sizeof(w); k++)
+  SS_IdlePollTraceHash = (SS_IdlePollTraceHash ^ b[k]) * 1099511628211ULL;
+}
+ #define SS_IDLEPOLL_TRACE_ADD(i, t, nt) SS_IdlePollTraceAdd((i), (t), (nt))
+#else
+ #define SS_IDLEPOLL_TRACE_ADD(i, t, nt) ((void)0)
+#endif
+/* The three units are events SH2_M_DMA, SH2_S_DMA, SCU_DMA, in that
+ * order and adjacent: the merge in EventHandler relies on it. */
+typedef char SS_IdlePoll_ids_adjacent[(SS_EVENT_SH2_S_DMA == SS_EVENT_SH2_M_DMA + 1 && SS_EVENT_SCU_DMA == SS_EVENT_SH2_M_DMA + 2) ? 1 : -1];
+
+/* Next poll of each idle unit, SS_EVENT_DISABLED_TS while the unit is
+ * in the event list. */
+static sscpu_timestamp_t SS_IdlePollNext[SS_IDLEPOLL_COUNT] = { SS_EVENT_DISABLED_TS, SS_EVENT_DISABLED_TS, SS_EVENT_DISABLED_TS };
+static sscpu_timestamp_t SS_IdlePollMin = SS_EVENT_DISABLED_TS;
+sscpu_timestamp_t SS_EventCheckTS;
+
+static INLINE void SS_IdlePollRecalcCheckTS(void)
+{
+ sscpu_timestamp_t m = SS_IdlePollNext[0];
+ if(SS_IdlePollNext[1] < m) m = SS_IdlePollNext[1];
+ if(SS_IdlePollNext[2] < m) m = SS_IdlePollNext[2];
+ SS_IdlePollMin = m;
+ /* next_event_ts == 0 (the exit sentinel) wins as before. */
+ SS_EventCheckTS = (next_event_ts < m) ? next_event_ts : m;
+}
+
+/* Every idle unit back into the event list at its pending poll time. */
+static void SS_IdlePollMaterialize(void)
+{
+ unsigned i;
+ if(SS_IdlePollMin == SS_EVENT_DISABLED_TS)
+  return;
+ for(i = 0; i < SS_IDLEPOLL_COUNT; i++)
+ {
+  if(SS_IdlePollNext[i] != SS_EVENT_DISABLED_TS)
+  {
+   events[SS_IDLEPOLL_FIRST + i].event_time = SS_IdlePollNext[i];
+   SS_IdlePollNext[i] = SS_EVENT_DISABLED_TS;
+  }
+ }
+ SS_IdlePollMin = SS_EVENT_DISABLED_TS;
+ next_event_ts = (Running > 0) ? FindNextEventTS() : 0;
+ SS_EventCheckTS = next_event_ts;
+}
+
+/* Forget the idle units (events were just reinitialised or loaded). */
+static void SS_IdlePollReset(void)
+{
+ SS_IdlePollNext[0] = SS_IdlePollNext[1] = SS_IdlePollNext[2] = SS_EVENT_DISABLED_TS;
+ SS_IdlePollRecalcCheckTS();
+}
+
+/* The idle poll of an SH-2 DMAC at stop t: SH_DMA_EVENT_HANDLER_BODY
+ * then SH7095_DMA_Update with no channel able to run, exact mode. */
+static INLINE sscpu_timestamp_t SS_IdlePollSH2(SH7095* z, const sscpu_timestamp_t t)
+{
+ if(MDFN_UNLIKELY(SH7095_BusLock))
+  return t + 1;
+ if(MDFN_UNLIKELY(t < z->DMA_Timestamp))
+  return z->DMA_Timestamp + 32;
+ if(MDFN_UNLIKELY(z->ExtHaltDMA))
+ {
+  z->DMA_Timestamp = t;
+  return t + 128;
+ }
+ if((t - 128) > z->DMA_Timestamp)
+  z->DMA_Timestamp = t - 128;
+ return t + ((t < z->DMA_SGEndTimestamp) ? 32 : 128);
+}
+
+/* The idle poll of the SCU DMA at stop t: SCU_UpdateDMA with no level
+ * active, exact mode. */
+static INLINE sscpu_timestamp_t SS_IdlePollSCU(const sscpu_timestamp_t t)
+{
+ const sscpu_timestamp_t lim = (SCU_DMA_RunUntil < t) ? SCU_DMA_RunUntil : t;
+ if(lim > SCU_DMA_TimeCounter)
+  SCU_DMA_TimeCounter = lim;
+ SCU_DMA_RunUntil = t + DMA_UpdateTimingGran;
+ return SCU_DMA_RunUntil;
+}
+
+static INLINE bool SS_IdlePollSH2Idle(SH7095* z)
+{
+ return !SH2_FastDMAEvents && !SH7095_DMA_RunCond(z, 0) && !SH7095_DMA_RunCond(z, 1);
+}
+
+static INLINE bool SS_IdlePollSCUIdle(void)
+{
+ return !SH2_FastDMAEvents && !DMALevel[0].Active && !DMALevel[1].Active && !DMALevel[2].Active;
+}
+
+/* Run unit i's poll at stop t (t == SH7095_mem_timestamp).  A unit that
+ * is still idle gets the short form.  One that has work again gets its
+ * full handler, exactly as its event would have: an SCU DMA level can
+ * start from an interrupt (CheckDMASFByInt) without rescheduling the
+ * event, and exact mode then leaves it to the next poll.  If the handler
+ * finds work it goes back into the event list. */
+static NO_INLINE void SS_IdlePollFull(const unsigned i, const sscpu_timestamp_t t)
+{
+ sscpu_timestamp_t nt;
+
+ SS_IdlePollNext[i] = SS_EVENT_DISABLED_TS;
+ nt = event_handlers[SS_IDLEPOLL_FIRST + i](t);
+ if(nt != SS_EVENT_DISABLED_TS)
+ {
+  events[SS_IDLEPOLL_FIRST + i].event_time = nt;
+  /* EventHandler sets next_event_ts from the list when it returns. */
+  if(Running > 0 && nt < next_event_ts)
+   next_event_ts = nt;
+ }
+}
+
+static INLINE void SS_IdlePollStep(const unsigned i, const sscpu_timestamp_t t)
+{
+ if(i == 2)
+ {
+  if(MDFN_LIKELY(SS_IdlePollSCUIdle()))
+  {
+   SS_IdlePollNext[2] = SS_IdlePollSCU(t);
+   SS_IDLEPOLL_TRACE_ADD(2, t, SS_IdlePollNext[2]);
+   return;
+  }
+ }
+ else if(MDFN_LIKELY(SS_IdlePollSH2Idle(&CPU[i])))
+ {
+  SS_IdlePollNext[i] = SS_IdlePollSH2(&CPU[i], t);
+  SS_IDLEPOLL_TRACE_ADD(i, t, SS_IdlePollNext[i]);
+  return;
+ }
+ SS_IdlePollFull(i, t);
+}
+
+/* What the run loops and CheckEventsByMemTS do at their deadline
+ * (SS_EventCheckTS): when no event is due, only idle DMA polls are, and
+ * they run here without entering EventHandler. */
+static INLINE bool SS_EventCheck(const sscpu_timestamp_t timestamp)
+{
+ if(MDFN_LIKELY(next_event_ts > timestamp))
+ {
+  /* Running > 0 here: the exit sentinel makes next_event_ts 0. */
+  if(SS_IdlePollNext[0] <= timestamp)
+   SS_IdlePollStep(0, timestamp);
+  if(SS_IdlePollNext[1] <= timestamp)
+   SS_IdlePollStep(1, timestamp);
+  if(SS_IdlePollNext[2] <= timestamp)
+   SS_IdlePollStep(2, timestamp);
+  SS_IdlePollRecalcCheckTS();
+  return Running > 0;
+ }
+ return EventHandler(timestamp);
+}
+
 /* NO_INLINE keeps the body out of any caller's no-unroll pragma scope
  * so -O2 auto-vectorizes the reduction (smin/sminv on aarch64). */
 NO_INLINE sscpu_timestamp_t FindNextEventTS(void)
@@ -1369,20 +1603,52 @@ extern int32_t SH7095_M_DMA_Update(int32_t et);
 extern int32_t SH7095_S_DMA_Update(int32_t et);
 extern uint32_t SH7095_BusLock;
 
-#define SH_DMA_EVENT_HANDLER_BODY(UPDATE_FN)                                                       \
+/* After a full update that leaves the unit idle, the unit leaves the
+ * event list and its next poll is kept in SS_IdlePollNext. */
+#define SH_DMA_EVENT_HANDLER_BODY(UPDATE_FN, CPUNUM)                                               \
 {                                                                                                  \
+ sscpu_timestamp_t nt;                                                                             \
  if(et < SH7095_mem_timestamp)                                                                     \
   return SH7095_mem_timestamp;                                                                     \
                                                                                                    \
  /* Must come after the (et < SH7095_mem_timestamp) check. */                                      \
  if(MDFN_UNLIKELY(SH7095_BusLock))                                                                 \
+ {                                                                                                 \
+  SS_IDLEPOLL_TRACE_ADD(CPUNUM, et, et + 1);                                                       \
   return et + 1;                                                                                   \
+ }                                                                                                 \
                                                                                                    \
- return UPDATE_FN(et);                                                                             \
+ nt = UPDATE_FN(et);                                                                               \
+ SS_IDLEPOLL_TRACE_ADD(CPUNUM, et, nt);                                                            \
+ if(SS_IDLEPOLL_ON && nt != SS_EVENT_DISABLED_TS && SS_IdlePollSH2Idle(&CPU[CPUNUM]))              \
+ {                                                                                                 \
+  SS_IdlePollNext[CPUNUM] = nt;                                                                    \
+  if(nt < SS_IdlePollMin)                                                                          \
+   SS_IdlePollMin = nt;                                                                            \
+  return SS_EVENT_DISABLED_TS;                                                                     \
+ }                                                                                                 \
+ return nt;                                                                                        \
 }
 
-static sscpu_timestamp_t SH_DMA_EventHandler_M(sscpu_timestamp_t et) SH_DMA_EVENT_HANDLER_BODY(SH7095_M_DMA_Update)
-static sscpu_timestamp_t SH_DMA_EventHandler_S(sscpu_timestamp_t et) SH_DMA_EVENT_HANDLER_BODY(SH7095_S_DMA_Update)
+static sscpu_timestamp_t SH_DMA_EventHandler_M(sscpu_timestamp_t et) SH_DMA_EVENT_HANDLER_BODY(SH7095_M_DMA_Update, 0)
+static sscpu_timestamp_t SH_DMA_EventHandler_S(sscpu_timestamp_t et) SH_DMA_EVENT_HANDLER_BODY(SH7095_S_DMA_Update, 1)
+
+static sscpu_timestamp_t SCU_DMA_EventHandler(sscpu_timestamp_t et)
+{
+ const sscpu_timestamp_t nt = SCU_UpdateDMA(et);
+
+ if(et >= SH7095_mem_timestamp)
+  SS_IDLEPOLL_TRACE_ADD(2, et, nt);
+
+ if(SS_IDLEPOLL_ON && et >= SH7095_mem_timestamp && SS_IdlePollSCUIdle())
+ {
+  SS_IdlePollNext[2] = nt;
+  if(nt < SS_IdlePollMin)
+   SS_IdlePollMin = nt;
+  return SS_EVENT_DISABLED_TS;
+ }
+ return nt;
+}
 
 #undef SH_DMA_EVENT_HANDLER_BODY
 
@@ -1406,7 +1672,7 @@ void InitEvents(void)
  event_handlers[SS_EVENT_SH2_M_DMA] = &SH_DMA_EventHandler_M;
  event_handlers[SS_EVENT_SH2_S_DMA] = &SH_DMA_EventHandler_S;
 
- event_handlers[SS_EVENT_SCU_DMA] = SCU_UpdateDMA;
+ event_handlers[SS_EVENT_SCU_DMA] = SCU_DMA_EventHandler;
  event_handlers[SS_EVENT_SCU_DSP] = SCU_UpdateDSP;
  /*event_handlers[SS_EVENT_SCU_INT] = SCU_UpdateInt;*/
 
@@ -1424,11 +1690,13 @@ void InitEvents(void)
  event_handlers[SS_EVENT_MIDSYNC] = MidSync;
  /*  */
  SS_SetEventNT(&events[SS_EVENT_MIDSYNC], SS_EVENT_DISABLED_TS);
+ SS_IdlePollReset();
 }
 
 void RebaseTS(const sscpu_timestamp_t timestamp)
 {
  unsigned i;
+ SS_IdlePollMaterialize();
  for(i = SS_EVENT__SYNFIRST + 1; i < SS_EVENT__SYNLAST; i++)
  {
   assert(events[i].event_time > timestamp);
@@ -1438,12 +1706,23 @@ void RebaseTS(const sscpu_timestamp_t timestamp)
  }
 
  next_event_ts = FindNextEventTS();
+ SS_EventCheckTS = next_event_ts;
 }
 
 void SS_SetEventNT(event_list_entry* e, const sscpu_timestamp_t next_timestamp)
 {
  const sscpu_timestamp_t old_t = e->event_time;
+ const unsigned ip = (unsigned)(e - &events[SS_IDLEPOLL_FIRST]);
  e->event_time = next_timestamp;
+
+ /* Scheduling an idle unit's event takes it back into the event list:
+  * the new time replaces its pending poll, as it would replace the
+  * pending event. */
+ if(ip < SS_IDLEPOLL_COUNT && SS_IdlePollNext[ip] != SS_EVENT_DISABLED_TS)
+ {
+  SS_IdlePollNext[ip] = SS_EVENT_DISABLED_TS;
+  SS_IdlePollRecalcCheckTS();
+ }
 
  if(MDFN_UNLIKELY(Running <= 0))
   next_event_ts = 0;
@@ -1451,6 +1730,8 @@ void SS_SetEventNT(event_list_entry* e, const sscpu_timestamp_t next_timestamp)
   next_event_ts = FindNextEventTS();
  else if(next_timestamp < next_event_ts)
   next_event_ts = next_timestamp;
+
+ SS_EventCheckTS = (next_event_ts < SS_IdlePollMin) ? next_event_ts : SS_IdlePollMin;
 }
 
 /* EventHandler was static INLINE; promoted to TU-external in phase 7c
@@ -1467,27 +1748,72 @@ bool EventHandler(const sscpu_timestamp_t timestamp)
  if(MDFN_UNLIKELY(Running <= 0))
   return false;
  best_t = next_event_ts;
- while(best_t <= timestamp)
+
+ /* Only idle polls due: run them in index order and go back. */
+ if(best_t > timestamp)
+  return SS_EventCheck(timestamp);
+
+ for(;;)
  {
   unsigned best_i = SS_EVENT__SYNFIRST + 1;
-  while(events[best_i].event_time != best_t)
-   best_i++;
+
+  if(best_t < timestamp)
+  {
+   /* Events due before the stop run first, in time order.  An idle
+    * poll due before the stop lands at the stop (its event would fire,
+    * find SH7095_mem_timestamp == timestamp past it and re-fire there),
+    * so it waits for these. */
+   while(events[best_i].event_time != best_t)
+    best_i++;
+  }
+  else
+  {
+   /* At the stop: lowest index first, events and idle polls alike. */
+   unsigned i;
+   bool idle = false;
+
+   if(SS_IdlePollMin <= timestamp)
+   {
+    for(i = 0; i < SS_IDLEPOLL_COUNT; i++)
+    {
+     if(events[SS_IDLEPOLL_FIRST + i].event_time == timestamp)
+      break;
+     if(SS_IdlePollNext[i] <= timestamp)
+     {
+      SS_IdlePollStep(i, timestamp);
+      SS_IdlePollRecalcCheckTS();
+      idle = true;
+      break;
+     }
+    }
+    if(idle)
+    {
+     best_t = FindNextEventTS();   /* a full poll may have put its unit back */
+     continue;
+    }
+   }
+   if(best_t > timestamp)
+    break;
+   while(events[best_i].event_time != best_t)
+    best_i++;
+  }
   events[best_i].event_time = event_handlers[best_i](best_t);
   best_t = FindNextEventTS();
  }
 
  next_event_ts = (Running > 0) ? best_t : 0;
+ SS_IdlePollRecalcCheckTS();
  return Running > 0;
 }
 
 static void CheckEventsByMemTS_Sub(void)
 {
- EventHandler(SH7095_mem_timestamp);
+ SS_EventCheck(SH7095_mem_timestamp);
 }
 
 void CheckEventsByMemTS(void)
 {
- if(MDFN_UNLIKELY(SH7095_mem_timestamp >= next_event_ts))
+ if(MDFN_UNLIKELY(SH7095_mem_timestamp >= SS_EventCheckTS))
   CheckEventsByMemTS_Sub();
 }
 
@@ -1497,6 +1823,7 @@ void SS_RequestEHLExit(void)
  {
   Running = -1;
   next_event_ts = 0;
+  SS_EventCheckTS = 0;
  }
 }
 
@@ -1504,6 +1831,7 @@ void SS_RequestMLExit(void)
 {
  Running = 0;
  next_event_ts = 0;
+ SS_EventCheckTS = 0;
 }
 
 /* ===================================================================
@@ -2696,6 +3024,7 @@ int LibRetro_StateAction(StateMem* sm, const unsigned load)
          log_cb( RETRO_LOG_WARN, "Bad state events data.\n" );
          InitEvents();
       }
+      SS_IdlePollReset();
 
       SH7095_PostStateLoad(&CPU[0], load, RecordedNeedEmuICache, NeedEmuICache);
       SH7095_PostStateLoad(&CPU[1], load, RecordedNeedEmuICache, NeedEmuICache);

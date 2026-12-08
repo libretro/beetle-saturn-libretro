@@ -89,6 +89,9 @@ extern uint32_t FMIsWriteable[FMISWRITEABLE_BITS / 32];
 extern int Running;
 extern ss_event_handler event_handlers[SS_EVENT__COUNT];
 extern sscpu_timestamp_t next_event_ts;
+/* min(next_event_ts, idle DMA polls): the deadline the run loops,
+ * CheckEventsByMemTS and the SH-2 JIT test (ss.c, SS_IdlePoll*). */
+extern sscpu_timestamp_t SS_EventCheckTS;
 
 #ifdef __cplusplus
 extern "C" {
