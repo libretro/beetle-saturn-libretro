@@ -1958,10 +1958,22 @@ static bool compile_block(Block* b)
     * Run the slot here, folding the head's words, then loop. */
    {
     const uint16_t slot = b->words[i + 1];
-    bool sp; g_blk_self_write_check = false;
-    { void* pr = x86_codegen_wptr(g_cg); sp = !is_branch_word(slot) && compile_body(slot); x86_codegen_set_wptr(g_cg, pr); }
+    /* Probe the slot as each ending will emit it.  The JMP/JSR/RTS and
+     * other-target endings run it with a live fetch and MOV.B off (the
+     * target could be a CMP/EQ or TST the interpreter fuses with it);
+     * the loop ending folds the head, so MOV.B is allowed unless the
+     * head is one.  Probing once with whatever g_blk_allow_movb the
+     * instruction before left behind let a MOV.B slot pass the probe and
+     * then compile to nothing at emission: its load was skipped. */
+    const bool loop_allow_movb = !((b->words[0] & 0xFF00) == 0x8800 || (b->words[0] & 0xFF00) == 0xC800);
+    bool sp, sp_loop; g_blk_self_write_check = false;
+    { void* pr = x86_codegen_wptr(g_cg);
+      g_blk_allow_movb = false;
+      sp = !is_branch_word(slot) && compile_body(slot); x86_codegen_set_wptr(g_cg, pr);
+      g_blk_allow_movb = loop_allow_movb;
+      sp_loop = !is_branch_word(slot) && compile_body(slot); x86_codegen_set_wptr(g_cg, pr); }
     g_blk_self_write_check = true;
-    { static int noloop = -1; if(noloop < 0) noloop = getenv("SH2JIT_NOLOOP") != NULL; if(noloop) sp = false; }
+    { static int noloop = -1; if(noloop < 0) noloop = getenv("SH2JIT_NOLOOP") != NULL; if(noloop) sp = sp_loop = false; }
     /* which delayed-branch ending applies (one slot copy per block, not three) */
     {
      const unsigned top = w >> 12;
@@ -2026,7 +2038,7 @@ static bool compile_block(Block* b)
       x86_label_bind(g_cg, &no);
      }
     }
-    if(sp && g_fetch_placement == FETCH_BEFORE && g_end_selfloop)
+    if(sp_loop && g_fetch_placement == FETCH_BEFORE && g_end_selfloop)
     {
      x86_label not_loop; x86_label_init(&not_loop);
      x86_mov_rm(g_cg, EAX, M_Z(O(PC)));
@@ -2037,7 +2049,7 @@ static bool compile_block(Block* b)
      x86_mov_rm(g_cg, PIN_OPID, M_Z(O(Pipe_ID))); x86_shift_ri(g_cg, X86_SHR, PIN_OPID, 24);
 #endif
      emit_pre_instr(&exit);
-     g_blk_allow_movb = !((b->words[0] & 0xFF00) == 0x8800 || (b->words[0] & 0xFF00) == 0xC800);
+     g_blk_allow_movb = loop_allow_movb;
      emit_folded_fetch(b->addr + 2, b->words[0], b->words[1]);   /* PC at slot body = head + 2 */
      compile_body(slot);
      emit_pc_advance();

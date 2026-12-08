@@ -55,6 +55,11 @@ ever edited in this core.
   local and mapped, with short frontend reads.
 - `sh tools/mapped_readahead_test.sh` - the mapped read-ahead.
 - `sh tools/save_writer_test.sh` - the save writer.
+- `sh tools/sh2jit_exactness_test.sh GAME [FRAMES]` - the SH-2 JIT
+  against the interpreter: machine state, picture and audio must be
+  identical. Run it on the BIOS menu (a GAME that does not exist; the
+  master SH-2 alone, so blocks) and on a game that uses the slave SH-2.
+  Any change to sh7095_jit_x86.c or to code the JIT calls runs it.
 - `sh tools/sched_exactness_test.sh GAME [FRAMES]` - the scheduling
   shortcuts in ss.c (idle DMA polls, the sound event outside the event
   list): built with and without them
