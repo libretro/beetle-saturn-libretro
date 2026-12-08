@@ -3,10 +3,11 @@
 #
 #   sh tools/sched_exactness_test.sh GAME [FRAMES]
 #
-# ss.c schedules some work differently from Mednafen while giving the
-# same result: idle SH-2 and SCU DMA polls and the sound event run
+# Some work is done differently from Mednafen while giving the same
+# result: ss.c runs idle SH-2 and SCU DMA polls and the sound event
 # outside the event list without stopping the CPUs (SS_IdlePoll*,
-# SS_SoundNext).  This builds the core twice -- as is, and with SS_SCHED_REFERENCE, which is
+# SS_SoundNext), and the SCSP gives silent slots a short path
+# (SilentSlots in scsp.inc).  This builds the core twice -- as is, and with SS_SCHED_REFERENCE, which is
 # Mednafen's own scheduling -- and runs GAME for FRAMES frames (default
 # 3600) through tools/headless_runner.c with the SH-2 interpreter, the
 # SH-2 JIT, and quantised interleave.  The whole machine state every 60
@@ -34,9 +35,10 @@ JOBS=$(nproc 2>/dev/null || echo 2)
 ${CC:-cc} -O2 -Ilibretro-common/include tools/headless_runner.c -o "$WORK/runner" -ldl
 ${CC:-cc} -O2 -shared -fPIC tools/faketime.c -o "$WORK/faketime.so"
 
-# The define is not a make dependency: rebuild ss.c each time.
+# The defines are not make dependencies: rebuild every file that reads
+# them each time (ss.c; sound.c, which includes scsp.inc).
 build() {
-   touch mednafen/ss/ss.c
+   touch mednafen/ss/ss.c mednafen/ss/sound.c
    make -j"$JOBS" CORE_DEFINE="$2" >"$WORK/build_$1.log" 2>&1 || { cat "$WORK/build_$1.log"; exit 1; }
    [ "$1" = plain ] || cp mednafen_saturn_libretro.so "$WORK/$1.so"
 }

@@ -2506,8 +2506,19 @@ INLINE void SS_SCSP_RunSample(SS_SCSP* z, int16_t* outlr)
  for(unsigned i = 0; i < 0x10; i++)
   z->DSP.MIXS[i] = 0;
  //
+ // Silent slots.  A slot that is released, at the maximum attenuation
+ // and not EG-bypassed has nothing for its EG to do: the release step
+ // clamps back to 0x3FF and the release phase has no transition.  Its
+ // wave access is off (WFAllowAccess needs EnvLevel < 0x3C0 or EG
+ // bypass), so with the zero source (not noise) and no SBXOR its sample
+ // is 0, and everything that uses only the sample does nothing: the
+ // level and ALFO, the direct mix, the DSP input mix.  Such slots skip
+ // those; the LFO, the LFSR, the sound stack, the slot monitor, the loop
+ // handling, a pending key-on and the effect mix run as for any slot.
+ // Most slots are silent most of the time (often all 32).  Built with
+ // SS_SCHED_REFERENCE no slot takes the short path (exactness test).
  //
- //
+ uint32_t SilentSlots = 0;
  for(unsigned slot = 0; slot < 32; slot++)
  {
   SS_SCSP_Slot* s = &z->Slots[slot];
@@ -2516,6 +2527,17 @@ INLINE void SS_SCSP_RunSample(SS_SCSP* z, int16_t* outlr)
   s->WFAllowAccess &= (s->EnvLevel < 0x3C0 || s->EGBypass);
   //
   //
+#ifndef SS_SCHED_REFERENCE   /* tools/sched_exactness_test.sh: Mednafen's full path for every slot */
+  if(s->EnvPhase == ENV_PHASE_RELEASE && s->EnvLevel == 0x3FF && !s->EGBypass && !(z->KeyExecute && s->KeyBit))
+#else
+  if(0)
+#endif
+  {
+   if(s->SourceControl != 1 && !s->SBXOR)
+    SilentSlots |= 1U << slot;
+   goto SilentLoopHandling;
+  }
+
   if(s->KRS == 0xF)
    key_eg_scale = 0x00;
   else
@@ -2544,6 +2566,7 @@ INLINE void SS_SCSP_RunSample(SS_SCSP* z, int16_t* outlr)
   }
   //
   //
+  SilentLoopHandling:;
   if(!s->InLoop)
   {
    if((uint16_t)(s->CurrentAddr + 1) > s->LoopStart)
@@ -2591,6 +2614,15 @@ INLINE void SS_SCSP_RunSample(SS_SCSP* z, int16_t* outlr)
   SS_SCSP_Slot* s = &z->Slots[slot];
   uint32_t mdata = 0;
   uint16_t sample = 0;
+
+  if(SilentSlots & (1U << slot))
+  {
+   /* See SilentSlots: release phase, EnvLevel 0x3FF, sample 0. */
+   mdata = (ENV_PHASE_RELEASE << 5) | (0x3FF >> 5);
+   SS_SCSP_RunLFO(s);
+   z->LFSR = (z->LFSR >> 1) | (((z->LFSR >> 5) ^ z->LFSR) & 1) << 16;
+   goto SilentStack;
+  }
 
   if(s->SourceControl == 1)
    sample = z->LFSR << 8;
@@ -2695,6 +2727,7 @@ INLINE void SS_SCSP_RunSample(SS_SCSP* z, int16_t* outlr)
    }
   }
 
+  SilentStack:;
   {
    uint64_t packed;
    memcpy(&packed, z->SoundStackDelayer, sizeof(z->SoundStackDelayer));
@@ -2721,12 +2754,15 @@ INLINE void SS_SCSP_RunSample(SS_SCSP* z, int16_t* outlr)
    z->SlotMonitorData = mdata;
   //
   //
+  if(!(SilentSlots & (1U << slot)))
+  {
   if(s->ToDSPLevel)
    z->DSP.MIXS[s->ToDSPSelect] = (z->DSP.MIXS[s->ToDSPSelect] + (((uint32_t)(int16_t)sample << 4) >> (7 - s->ToDSPLevel))) & 0xFFFFF;
   //
   //
   out_accum[0] += ((int16_t)sample * s->DirectVolume[0]) >> 14;
   out_accum[1] += ((int16_t)sample * s->DirectVolume[1]) >> 14;
+  }
 
   {
    const uint16_t eff_sample = (slot & 0x10) ? ((slot & 0xE) ? 0 : z->EXTS[slot & 0x1]) : z->DSP.EFREG[slot];
