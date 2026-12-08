@@ -74,6 +74,7 @@ typedef struct
  const uintptr_t* fmap;  /* SH7095_FastMap, for blocks' live fetch */
  const uint8_t* opid;    /* op-id table, for blocks' live fetch (R15 carries the op byte in blocks) */
  uint8_t self_write;    /* a block stored into its own address range */
+ const void* mid_target;  /* block code to jump to after a block's mid-entry prologue */
 } SH2JitEnv;
 static SH2JitEnv g_env;
 #define E(field) ((int32_t)offsetof(SH2JitEnv, field))
@@ -1506,7 +1507,7 @@ static bool compile_body(uint32_t instr)
 #define BLK_SETS        (1u << BLK_SET_BITS)
 #define BLK_HASH_MUL    0x9E3779B1u
 
-typedef struct
+typedef struct Block_s
 {
  uint32_t addr;            /* address of the first instruction; 0 = empty */
  uint32_t nwords;          /* instructions in the block */
@@ -1514,6 +1515,22 @@ typedef struct
  uint16_t words[BLK_MAX_INSTR + 2];
  void (*code)(struct SH7095*);
  void* chain_entry;        /* validation stub + head, for direct jumps from other blocks (NULL: not chainable) */
+ /* Entry partway through (x86-64).  An exit at an event deadline or an
+  * FRT/WDT check leaves the PC inside a block; compiling a new block at
+  * every such address made the BIOS menu compile 21,000 blocks for
+  * 15,000 distinct starts.  mid_code is a second prologue that sets up
+  * what the head's does and jumps to g_env.mid_target; entry_off[i] is
+  * instruction i's code offset from code (0: no entry there). */
+ void (*mid_code)(struct SH7095*);
+ uint16_t entry_off[BLK_MAX_INSTR];
+ uint32_t gen;             /* changes on every compile into this way */
+ /* An alias: addr resumes inside alias_host's code at instruction
+  * alias_idx, valid while alias_host still holds generation alias_gen.
+  * code, chain_entry stay NULL and nvalid 0, so nothing else takes it
+  * for a block. */
+ struct Block_s* alias_host;
+ uint32_t alias_gen;
+ uint8_t alias_idx;
 } Block;
 
 /* Pending direct jumps to blocks not compiled yet: rel32 sites that
@@ -1526,6 +1543,7 @@ static unsigned g_nlinks;
 
 static Block g_blk[BLK_TABLE_SIZE];
 static uint8_t g_blk_victim[BLK_SETS];   /* next way to replace in each set once all are taken */
+static uint32_t g_blk_gen;
 static x86_codegen* g_blk_cg = NULL;     /* blocks' own code segment; flushed wholesale when full */
 #define BLK_CODE_BYTES ((size_t)32 << 20)
 static unsigned g_blk_max = BLK_MAX_INSTR;   /* SH2JIT_BLKMAX env overrides (diagnostic) */
@@ -1549,8 +1567,9 @@ static Block* blk_lookup(uint32_t addr)
  return NULL;
 }
 
-/* A way to (re)use for addr: an empty one, else the set's next victim. */
-static Block* blk_claim(uint32_t addr)
+/* A way to (re)use for addr: an empty one, else the set's next victim,
+ * never `keep` (the block an alias is being made for). */
+static Block* blk_claim(uint32_t addr, const Block* keep)
 {
  const uint32_t base = blk_set_base(addr);
  Block* set = &g_blk[base];
@@ -1559,6 +1578,8 @@ static Block* blk_claim(uint32_t addr)
   if(!set[w].addr)
    return &set[w];
  w = g_blk_victim[base / BLK_WAYS];
+ if(&set[w] == keep)
+  w = (w + 1) & (BLK_WAYS - 1);
  g_blk_victim[base / BLK_WAYS] = (uint8_t)((w + 1) & (BLK_WAYS - 1));
  return &set[w];
 }
@@ -1870,6 +1891,10 @@ static bool compile_block(Block* b)
  g_cg = g_blk_cg;
  g_in_block = true;
  x86_label_init(&exit); x86_label_init(&head);
+ memset(b->entry_off, 0, sizeof b->entry_off);
+ b->mid_code = NULL;
+ b->alias_host = NULL;
+ b->gen = ++g_blk_gen;
  start = x86_codegen_wptr(g_cg);
  emit_entry_frame();
 #if X86EMIT_64
@@ -1948,6 +1973,17 @@ static bool compile_block(Block* b)
     break;
    }
   }
+#if X86EMIT_64
+  /* An instruction boundary with the PC where the head's contract puts
+   * it for this instruction: entering here with the head's pins is
+   * entering the block here (pre-instruction checks come next). */
+  if(i > 0 && g_pc_known && g_pc_value == pc_at_body)
+  {
+   const size_t off = (size_t)((uint8_t*)instr_start - (uint8_t*)start);
+   if(off <= 0xFFFF)
+    b->entry_off[i] = (uint16_t)off;
+  }
+#endif
   emit_pre_instr(&exit);
   if(is_branch_word(w))
   {
@@ -2221,10 +2257,30 @@ static bool compile_block(Block* b)
  x86_alu_ri64(g_cg, X86_ADD, ESP, 8); x86_pop(g_cg, PIN_TS);
 #endif
  x86_jmp_abs(g_cg, g_exit_stub);
+#if X86EMIT_64
+ {
+  /* Mid-entry prologue: the head's, then a jump to g_env.mid_target. */
+  void* mid = x86_codegen_wptr(g_cg);
+  emit_entry_frame();
+  x86_push(g_cg, PIN_TS); x86_alu_ri64(g_cg, X86_SUB, ESP, 8);
+  x86_mov_rm(g_cg, PIN_TS, M_Z(O(timestamp)));
+  emit_deadline_load();
+  emit_env_ptr(S0, E(mem_ts));
+  x86_mov_rm(g_cg, PIN_MEMTS, S0, X86_NOIDX, 0, 0);
+  x86_mov_rm(g_cg, PIN_OPID, M_Z(O(Pipe_ID)));
+  x86_shift_ri(g_cg, X86_SHR, PIN_OPID, 24);
+  emit_env_base(S0);
+  x86_mov_rm64(g_cg, EAX, S0, X86_NOIDX, 0, E(mid_target));
+  x86_jmp_r(g_cg, EAX);
+  b->mid_code = (void (*)(struct SH7095*))mid;
+ }
+#endif
  if(!ok || x86_codegen_overflowed(g_cg))
  {
   x86_codegen_set_wptr(g_cg, start);
   b->chain_entry = NULL;
+  b->mid_code = NULL;
+  memset(b->entry_off, 0, sizeof b->entry_off);
   g_cg = saved_cg;
   return false;
  }
@@ -2258,6 +2314,26 @@ static bool compile_block(Block* b)
 /* Entry: called when the slave is off and Pipe_ID marks an ordinary
  * instruction.  Runs a block from the current position; returns false
  * when none can be compiled here (caller runs one step otherwise). */
+/* Run alias a (see Block) if its host is still the block it was made
+ * for and the host's words from the entry on still match memory and the
+ * pipeline, as the head entry checks them; false otherwise. */
+static bool blk_run_alias(struct SH7095* z, const Block* a, uint16_t w0, uint16_t w1)
+{
+ const Block* h = a->alias_host;
+ const uint32_t k = a->alias_idx;
+ uint32_t i;
+ if(h->gen != a->alias_gen || !h->code || !h->mid_code || h->alias_host || h->addr != a->addr - k * 2 || k >= h->nwords)
+  return false;
+ if(h->words[k] != w0 || h->words[k + 1] != w1)
+  return false;
+ for(i = k; i < h->nvalid; i++)
+  if(guest_word(h->addr + i * 2) != h->words[i])
+   return false;
+ g_env.mid_target = (const uint8_t*)h->code + h->entry_off[k];
+ h->mid_code(z);
+ return true;
+}
+
 bool SH2JIT_RunBlock(struct SH7095* z)
 {
  const uint32_t addr = z->PC - 4;
@@ -2267,10 +2343,37 @@ bool SH2JIT_RunBlock(struct SH7095* z)
  if((int32_t)addr < 0) return false;
  b = blk_lookup(addr);
  SH2JIT_BlockStats[0]++;
+ if(b && b->alias_host)
+ {
+  if(blk_run_alias(z, b, w0, w1))
+   return true;
+  b->alias_host = NULL;                         /* stale or not valid now: reuse the way */
+  b->addr = 0;
+  b = NULL;
+ }
  if(b && !b->code && b->nvalid == 1 && b->words[0] == w0 && guest_word(addr) == w0)
   return false;                                 /* known uncompilable here */
  if(!b)
-  b = blk_claim(addr);
+ {
+  /* Inside a compiled block?  Resume there instead of compiling. */
+  uint32_t k;
+  for(k = 1; k < BLK_MAX_INSTR; k++)
+  {
+   Block* h = blk_lookup(addr - k * 2);
+   if(h && h->code && !h->alias_host && h->mid_code && k < h->nwords && h->entry_off[k])
+   {
+    Block* a = blk_claim(addr, h);
+    a->addr = addr; a->code = NULL; a->chain_entry = NULL; a->mid_code = NULL;
+    a->nwords = 0; a->nvalid = 0;
+    a->alias_host = h; a->alias_gen = h->gen; a->alias_idx = (uint8_t)k;
+    if(blk_run_alias(z, a, w0, w1))
+     return true;
+    a->alias_host = NULL; a->addr = 0;
+    break;
+   }
+  }
+  b = blk_claim(addr, NULL);
+ }
  else if(b->code)
  {
   /* validate against memory (code may have been rewritten or reloaded) */
