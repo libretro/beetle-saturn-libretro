@@ -52,6 +52,10 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <wchar.h>
+#if !defined(_XBOX) && !defined(__WINRT__)
+#include <windows.h>
+#endif
 #else
 #include <unistd.h> /* stat() is defined here */
 #endif
@@ -93,19 +97,12 @@ size_t strftime_am_pm(char *s, size_t len, const char* format,
 
 #if defined(_WIN32) && !defined(_XBOX) && !defined(UNICODE)
    /* Only Windows writes the local codepage; an ASCII result is
-    * already UTF-8 */
+    * already UTF-8, any other converts in place */
    for (i = 0; i < _len; i++)
       if ((unsigned char)s[i] >= 0x80)
          break;
-   if (i < _len)
-   {
-      char local[256];
-      if (strlcpy(local, s, sizeof(local)) < sizeof(local)
-            && local_to_utf8_string(local, s, len) && *s)
-         _len = strlen(s);
-      else
-         _len = strlcpy(s, local, len);
-   }
+   if (i < _len && local_to_utf8_string(s, s, len))
+      _len = strlen(s);
 #endif
    return _len;
 }
@@ -966,6 +963,91 @@ bool path_is_absolute(const char *path)
  *       e.g. on Android it is "/"
  *       Use of fill_pathname_resolve_relative() should be preferred
  **/
+#if !defined(RARCH_CONSOLE) && !defined(_WIN32)
+/* Resolves ".", ".." and repeated slashes in @s by its text alone,
+ * rebasing a relative path on the current working directory; no
+ * component needs to exist.  Returns @s, or NULL when the result would
+ * not fit or a ".." would climb above the root. */
+char *path_resolve_lexical(char *s, size_t len)
+{
+   /* on the heap: a path is more than a thread's stack on the small
+    * targets can spare */
+   char *tmp;
+   char *ret = NULL;
+   size_t t;
+   char *p;
+   const char *next;
+   const char *buf_end;
+   if (!(tmp = (char*)malloc(PATH_MAX_LENGTH)))
+      return NULL;
+   t       = 0;
+   if (!path_is_absolute(s))
+   {
+      size_t _len;
+      size_t s_len;
+      if (!getcwd(tmp, PATH_MAX_LENGTH - 1))
+         goto end;
+      _len  = strlen(tmp);
+      t    += _len;
+      if (tmp[_len - 1] != '/')
+         tmp[t++] = '/';
+      if (!s || *s == '\0')
+      {
+         tmp[t] = '\0';
+         strlcpy(s, tmp, len);
+         ret = s;
+         goto end;
+      }
+      s_len = strlen(s);
+      if (t + s_len >= PATH_MAX_LENGTH)
+         goto end;
+      buf_end = s + s_len;
+      p = s;
+   }
+   else
+   {
+      /* Leave one byte for the eventual '\0' terminator. */
+      for (p = s; *p == '/' && t < PATH_MAX_LENGTH - 1; p++)
+         tmp[t++] = '/';
+      if (*p == '/')           /* still more slashes -> input too long */
+         goto end;
+      buf_end = p + strlen(p);
+   }
+   do
+   {
+      if (!(next = strchr(p, '/')))
+         next = buf_end;
+      if (next - p == 2 && p[0] == '.' && p[1] == '.')
+      {
+         p = (char *)next + 1;
+         if (t == 1 || tmp[t - 2] == '/')
+            goto end;
+         t -= 2;
+         while (tmp[t] != '/')
+            t--;
+         t++;
+      }
+      else if (next - p == 1 && p[0] == '.')
+         p = (char *)next + 1;
+      else if (next - p == 0)
+         p += 1;
+      else
+      {
+         if (t + (next - p) + 1 > PATH_MAX_LENGTH - 1)
+            goto end;
+         while (p <= next)
+            tmp[t++] = *p++;
+      }
+   } while (next < buf_end);
+   tmp[t] = '\0';
+   strlcpy(s, tmp, len);
+   ret = s;
+end:
+   free(tmp);
+   return ret;
+}
+#endif
+
 char *path_resolve_realpath(char *s, size_t len, bool resolve_symlinks)
 {
 #if !defined(RARCH_CONSOLE) && defined(RARCH_INTERNAL)
@@ -989,11 +1071,6 @@ char *path_resolve_realpath(char *s, size_t len, bool resolve_symlinks)
    }
    return ret;
 #else
-   char tmp[PATH_MAX_LENGTH];
-   size_t t;
-   char *p;
-   const char *next;
-   const char *buf_end;
    if (resolve_symlinks)
    {
       /* realpath() reads @s and answers in its own buffer: @s is left
@@ -1005,67 +1082,7 @@ char *path_resolve_realpath(char *s, size_t len, bool resolve_symlinks)
       free(real_path);
       return s;
    }
-   t       = 0;
-   if (!path_is_absolute(s))
-   {
-      size_t _len;
-      size_t s_len;
-      if (!getcwd(tmp, PATH_MAX_LENGTH - 1))
-         return NULL;
-      _len  = strlen(tmp);
-      t    += _len;
-      if (tmp[_len - 1] != '/')
-         tmp[t++] = '/';
-      if (!s || *s == '\0')
-      {
-         tmp[t] = '\0';
-         strlcpy(s, tmp, len);
-         return s;
-      }
-      s_len = strlen(s);
-      if (t + s_len >= PATH_MAX_LENGTH)
-         return NULL;
-      buf_end = s + s_len;
-      p = s;
-   }
-   else
-   {
-      /* Leave one byte for the eventual '\0' terminator. */
-      for (p = s; *p == '/' && t < PATH_MAX_LENGTH - 1; p++)
-         tmp[t++] = '/';
-      if (*p == '/')           /* still more slashes -> input too long */
-         return NULL;
-      buf_end = p + strlen(p);
-   }
-   do
-   {
-      if (!(next = strchr(p, '/')))
-         next = buf_end;
-      if (next - p == 2 && p[0] == '.' && p[1] == '.')
-      {
-         p = (char *)next + 1;
-         if (t == 1 || tmp[t - 2] == '/')
-            return NULL;
-         t -= 2;
-         while (tmp[t] != '/')
-            t--;
-         t++;
-      }
-      else if (next - p == 1 && p[0] == '.')
-         p = (char *)next + 1;
-      else if (next - p == 0)
-         p += 1;
-      else
-      {
-         if (t + (next - p) + 1 > PATH_MAX_LENGTH - 1)
-            return NULL;
-         while (p <= next)
-            tmp[t++] = *p++;
-      }
-   } while (next < buf_end);
-   tmp[t] = '\0';
-   strlcpy(s, tmp, len);
-   return s;
+   return path_resolve_lexical(s, len);
 #endif
 #endif
    return NULL;
