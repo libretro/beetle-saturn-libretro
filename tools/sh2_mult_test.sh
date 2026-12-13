@@ -23,7 +23,7 @@
 set -e
 FRAMES=${1:-300}
 # master and slave iteration counts after 300 frames, data cache, exact interleave
-EXPECT="0005b35e 0003cce9"
+EXPECT="0004f75f 00034f93"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 WORK=${TMPDIR:-/tmp}/sh2_mult_test.$$

@@ -1,7 +1,8 @@
 ! sh2_mult_bios.s - a stand-in Saturn BIOS for tools/sh2_mult_test.sh.
 !
 ! Both SH-2s loop over every multiplier instruction - MUL.L, DMULS.L,
-! DMULU.L, MULS.W, MULU.W, MAC.L, MAC.W, CLRMAC and the STS, LDS, STS.L
+! DMULU.L, MULS.W, MULU.W, MAC.L and MAC.W (with SR.S clear and set),
+! CLRMAC and the STS, LDS, STS.L
 ! and LDS.L forms of MACH, MACL and PR - at different distances from each
 ! other and from loads.  The master reads its operands through the cache,
 ! the slave uncached, so the slave stops mid-instruction on the bus.  Each
@@ -106,6 +107,22 @@ loop:
 	mac.l	@r12+,@r13+
 	nop
 	mac.l	@r12+,@r13+
+	! saturating forms (SR.S set; the SH-2 has no SETS/CLRS)
+	stc	sr,r0
+	or	#2,r0
+	ldc	r0,sr
+	lds	r10,mach
+	lds	r11,macl
+	mac.l	@r12+,@r13+
+	mac.w	@r12+,@r13+
+	mac.w	@r12+,@r13+
+	sts	mach,r0
+	add	r0,r10
+	sts	macl,r0
+	add	r0,r11
+	stc	sr,r0
+	and	#0xFD,r0
+	ldc	r0,sr
 	mov.l	@r8+,r0
 	mac.l	@r8+,@r8+	! n == m
 	sts.l	mach,@-r9

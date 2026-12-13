@@ -1120,6 +1120,18 @@ static void emit_mult_start(int32_t states)
  x86_mov_mr(g_cg, M_Z(O(MM_until)), EAX);
 }
 
+/* MAC.L / MAC.W with SR.S clear: MAC += RAX, the product, sign-extended to
+ * 64 bits.  MACH and MACL sit next to each other (MACH first), so the pair
+ * is one 64-bit load and store, rotated into MACH:MACL order and back. */
+static void emit_mac64_add_rax(void)
+{
+ x86_mov_rm64(g_cg, EDX, M_Z(O(MACH)));
+ x86_shift_ri64(g_cg, 1 /* ROR */, EDX, 32);
+ x86_alu_rr64(g_cg, X86_ADD, EAX, EDX);
+ x86_shift_ri64(g_cg, 1 /* ROR */, EAX, 32);
+ x86_mov_mr64(g_cg, M_Z(O(MACH)), EAX);
+}
+
 /* MUL.L / DMULS / DMULU timing, the fetch between the two MA stages:
  *   timestamp++; MULT_MA_STAGE; fetch; MULT_MA_STAGE;
  *   MA_until = max(MA_until, MM_until); MM_until = MA_until + 4 */
@@ -1168,18 +1180,31 @@ static bool compile_sys(uint32_t instr)
      * MAC.L to the interpreter. */
     /* timestamp++, read m0 from R[m], R[m] += 4, the fetch, read m1 from
      * R[n], R[n] += 4 -- in that order (n == m reads the incremented
-     * address), then the multiplier's start; operands parked in the
-     * interpreter's own resume fields, arithmetic in the C helper. */
+     * address), then the multiplier's start; m0 parked in the
+     * interpreter's own resume field across the fetch and the second read. */
     ts_add_imm(1);
     emit_mult_ma_stage();
     x86_mov_rm(g_cg, EAX, M_Z(O_R(m))); emit_mem_read(MEM_32, false); x86_mov_mr(g_cg, M_Z(O(Resume_MAC_L_m0)), EAX);
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(m)), 4);
     g_fetch_emitter();
     emit_mult_ma_stage();
-    x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); emit_mem_read(MEM_32, false); x86_mov_mr(g_cg, M_Z(O(Resume_MAC_L_m1)), EAX);
+    x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); emit_mem_read(MEM_32, false);
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(n)), 4);
+    {
+     /* S clear: the product and the sum inline, m1 straight from the read;
+      * S set (saturation): m1 parked too and the C helper. */
+     x86_label sat, done;
+     x86_label_init(&sat); x86_label_init(&done);
+     x86_test_mi8(g_cg, M_Z(O(SR)), 0x02); x86_jcc(g_cg, X86_CC_NE, &sat);
+     x86_movsxd_rr(g_cg, EAX, EAX); x86_movsxd_rm(g_cg, ECX, M_Z(O(Resume_MAC_L_m0))); x86_imul_rr64(g_cg, EAX, ECX);
+     emit_mac64_add_rax();
+     x86_jmp(g_cg, &done);
+     x86_label_bind(g_cg, &sat);
+     x86_mov_mr(g_cg, M_Z(O(Resume_MAC_L_m1)), EAX);
+     emit_call_z((const void*)&SH7095_JIT_MACL_Arith);
+     x86_label_bind(g_cg, &done);
+    }
     emit_mult_start(4);
-    emit_call_z((const void*)&SH7095_JIT_MACL_Arith);
     g_fetch_placement = FETCH_EMITTED_BY_BODY; g_body_touches_memory = true; return true;
    }
    if(instr == 0x0028)                                                                                                  /* CLRMAC */
@@ -1312,10 +1337,24 @@ static bool compile_sys(uint32_t instr)
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(m)), 2);
     g_fetch_emitter();
     emit_mult_ma_stage();
-    x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); emit_mem_read(MEM_16, false); x86_mov_mr16(g_cg, M_Z(O(Resume_MAC_W_m1)), EAX);
+    x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); emit_mem_read(MEM_16, false);
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(n)), 2);
+    {
+     /* as MAC.L: S clear inline, S set (the 32-bit saturating form) in C */
+     x86_label sat, done;
+     x86_label_init(&sat); x86_label_init(&done);
+     x86_test_mi8(g_cg, M_Z(O(SR)), 0x02); x86_jcc(g_cg, X86_CC_NE, &sat);
+     x86_movsx_rr16(g_cg, ECX, EAX); x86_movsxd_rr(g_cg, ECX, ECX);
+     x86_movsx_rm16(g_cg, EAX, M_Z(O(Resume_MAC_W_m0))); x86_movsxd_rr(g_cg, EAX, EAX);
+     x86_imul_rr64(g_cg, EAX, ECX);
+     emit_mac64_add_rax();
+     x86_jmp(g_cg, &done);
+     x86_label_bind(g_cg, &sat);
+     x86_mov_mr16(g_cg, M_Z(O(Resume_MAC_W_m1)), EAX);
+     emit_call_z((const void*)&SH7095_JIT_MACW_Arith);
+     x86_label_bind(g_cg, &done);
+    }
     emit_mult_start(2);
-    emit_call_z((const void*)&SH7095_JIT_MACW_Arith);
     g_fetch_placement = FETCH_EMITTED_BY_BODY; g_body_touches_memory = true; return true;
    }
    if((instr & 0xFF) == 0x0A || (instr & 0xFF) == 0x1A || (instr & 0xFF) == 0x2A)                                     /* LDS Rm,MACH/MACL/PR */
