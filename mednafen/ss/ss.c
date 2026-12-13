@@ -2449,7 +2449,7 @@ bool MDFN_COLD InitCommon(const unsigned cpucache_emumode, const unsigned horrib
       struct tm* ht;
       struct tm ct;
 
-      if(calendar_rtc_start_tm(&calendar_iface, &ct))
+      if(calendar_rtc_start_tm(&calendar_rtc_iface, &ct))
          ht = &ct;
       else if((ut = time(NULL)) == (time_t)-1)
       {
