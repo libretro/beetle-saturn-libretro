@@ -60,6 +60,14 @@ ever edited in this core.
   identical. Run it on the BIOS menu (a GAME that does not exist; the
   master SH-2 alone, so blocks) and on a game that uses the slave SH-2.
   Any change to sh7095_jit_x86.c or to code the JIT calls runs it.
+- `sh tools/sh2_mult_test.sh` - the SH-2 multiplier, needing no BIOS
+  or content: tools/sh2_mult_bios.s runs every multiplier instruction
+  and the MACH/MACL/PR moves on both SH-2s, the slave uncached. The JIT
+  must match the interpreter (data and full cache emulation), a state
+  saved, reloaded and loaded back must match a straight run, and the
+  pinned iteration counts must not move. Any change to the SH-2's timing
+  or to its multiplier, MACH/MACL or PR instructions, in the interpreter
+  or the JIT, runs it; a timing change that is meant updates `EXPECT`.
 - `sh tools/sched_exactness_test.sh GAME [FRAMES]` - the exact
   shortcuts: in ss.c the idle DMA polls and the sound event outside the
   event list, in scsp.inc the silent-slot path, in sh7095.inc the FRC

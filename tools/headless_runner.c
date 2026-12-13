@@ -42,6 +42,15 @@
 **   RUNNER_PRESS=N:B        hold joypad button B (RETRO_DEVICE_ID_JOYPAD_*
 **                           number) on port 0 for frames N..N+9.
 **   RUNNER_VERBOSE=1        pass the core's info-level log through.
+**   RUNNER_RELOAD_EVERY=N   every N frames save the state, unload and
+**                           reload the content and load the state back:
+**                           a run that agrees with one without it shows
+**                           the state restores everything, mid-instruction
+**                           slave SH-2 resume points included.
+**   RUNNER_RAM_WORDS=O:N    after the last frame, print N big-endian 32-bit
+**                           words of work RAM from byte offset O (hex; the
+**                           high bank is at 100000), to check what a test
+**                           program left there.
 **
 ** Profiling: perf record -F 499 -D 40000 -- ./runner ... 7200 skips the
 ** BIOS boot and records the attract mode.
@@ -271,6 +280,8 @@ typedef void (*retro_unload_game_t)(void);
 typedef void (*retro_get_system_av_info_t)(struct retro_system_av_info*);
 typedef size_t (*retro_serialize_size_t)(void);
 typedef bool (*retro_serialize_t)(void*, size_t);
+typedef void* (*retro_get_memory_data_t)(unsigned);
+typedef bool (*retro_unserialize_t)(const void*, size_t);
 
 /* FNV-1a over a savestate: the whole machine, so two runs that agree on
  * every hash agree on everything the emulator considers state. */
@@ -326,7 +337,7 @@ int main(int argc, char** argv)
  if(!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
  SYM(retro_set_environment) SYM(retro_set_video_refresh) SYM(retro_set_audio_sample) SYM(retro_set_audio_sample_batch)
  SYM(retro_set_input_poll) SYM(retro_set_input_state) SYM(retro_init) SYM(retro_deinit) SYM(retro_load_game)
- SYM(retro_run) SYM(retro_unload_game) SYM(retro_get_system_av_info) SYM(retro_serialize_size) SYM(retro_serialize)
+ SYM(retro_run) SYM(retro_unload_game) SYM(retro_get_system_av_info) SYM(retro_serialize_size) SYM(retro_serialize) SYM(retro_get_memory_data) SYM(retro_unserialize)
  p_retro_set_environment(env_cb);
  p_retro_set_video_refresh(video_cb);
  p_retro_set_audio_sample(audio_cb);
@@ -345,6 +356,7 @@ int main(int argc, char** argv)
   const char* he = getenv("RUNNER_HASH_EVERY"); int every = he ? atoi(he) : 0;
   void* sbuf = NULL; size_t scap = 0;
   int ftime = getenv("RUNNER_FRAMETIME") != NULL;
+  const int reload_every = getenv("RUNNER_RELOAD_EVERY") ? atoi(getenv("RUNNER_RELOAD_EVERY")) : 0;
   double* ft = ftime ? (double*)malloc(sizeof(double) * (frames > 0 ? frames : 1)) : NULL;
   for(i = 0; i < frames; i++)
   {
@@ -359,6 +371,16 @@ int main(int argc, char** argv)
    else
    p_retro_run();
    frames_run++;
+   if(reload_every && ((i + 1) % reload_every) == 0)
+   {
+    const size_t n = p_retro_serialize_size();
+    void* b = malloc(n);
+    if(!b || !p_retro_serialize(b, n)) { fprintf(stderr, "frame %d: serialize failed\n", i + 1); return 4; }
+    p_retro_unload_game();
+    if(!p_retro_load_game(&gi)) { fprintf(stderr, "frame %d: reload failed\n", i + 1); return 4; }
+    if(!p_retro_unserialize(b, n)) { fprintf(stderr, "frame %d: unserialize failed\n", i + 1); return 4; }
+    free(b);
+   }
    if(lend_data) { fprintf(stderr, "frame %lu: lent buffer never pushed\n", frames_run); return 3; }
    if(every && ((i + 1) % every) == 0)
     printf("frame %6d state %016llx\n", i + 1, (unsigned long long)hash_state(p_retro_serialize_size, p_retro_serialize, &sbuf, &scap));
@@ -381,6 +403,20 @@ int main(int argc, char** argv)
   fprintf(stderr, "%d frames in %.2f s = %.1f fps (%.2fx realtime at %.2f fps)\n", frames, s, frames / s, (frames / s) / av.timing.fps, av.timing.fps);
   if(lend_every)
    fprintf(stderr, "lent %lu: %lu pushed zero-copy, %lu duped\n", lend_asked, lend_zero_copy, lend_dupes);
+ }
+ if(getenv("RUNNER_RAM_WORDS"))
+ {
+  const unsigned char* ram = (const unsigned char*)p_retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+  unsigned long off = strtoul(getenv("RUNNER_RAM_WORDS"), NULL, 16);
+  const char* c = strchr(getenv("RUNNER_RAM_WORDS"), ':');
+  unsigned long n = c ? strtoul(c + 1, NULL, 10) : 1, w;
+  for(w = 0; ram && w < n; w++)
+  {
+   /* the core keeps work RAM as host-order 16-bit words */
+   const unsigned long o = off + w * 4;
+   const unsigned hi = ram[o] | (ram[o + 1] << 8), lo = ram[o + 2] | (ram[o + 3] << 8);
+   printf("ram %06lx %04x%04x\n", o, hi, lo);
+  }
  }
  if(wav_f) { wav_header(wav_f, (unsigned)(av.timing.sample_rate + 0.5), wav_frames); fclose(wav_f); }
  p_retro_unload_game(); p_retro_deinit(); dlclose(h);
