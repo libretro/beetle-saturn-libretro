@@ -41,6 +41,9 @@
 **                           at the rate the core reports.
 **   RUNNER_PRESS=N:B        hold joypad button B (RETRO_DEVICE_ID_JOYPAD_*
 **                           number) on port 0 for frames N..N+9.
+**   RUNNER_INPUT=F:L:B,...  hold joypad button B on port 0 for frames F..F+L-1;
+**                           as many holds as needed, overlapping is fine.
+**   RUNNER_SHOTS=DIR:N      write every Nth frame to DIR/<frame>.ppm.
 **   RUNNER_VERBOSE=1        pass the core's info-level log through.
 **   RUNNER_RELOAD_EVERY=N   every N frames save the state, unload and
 **                           reload the content and load the state back:
@@ -201,6 +204,8 @@ static bool env_cb(unsigned cmd, void* data)
 }
 
 static const char* dump_path;
+static const char* shot_dir; static unsigned long shot_every;
+static void write_ppm(const char* path, const void* d, unsigned w, unsigned h, size_t p);
 static int frame_hash;
 static void video_cb(const void* d, unsigned w, unsigned h, size_t p)
 {
@@ -229,8 +234,19 @@ static void video_cb(const void* d, unsigned w, unsigned h, size_t p)
    printf("frame %6lu %ux%u %016llx\n", frames_run, w, h, (unsigned long long)fh);
   }
  }
- if(!dump_path || !d) return;
- FILE* f = fopen(dump_path, "wb"); unsigned y, x;
+ if(!d) return;
+ if(shot_every && (frames_run % shot_every) == 0)
+ {
+  char name[1024];
+  snprintf(name, sizeof(name), "%s/%06lu.ppm", shot_dir, frames_run);
+  write_ppm(name, d, w, h, p);
+ }
+ if(!dump_path) return;
+ write_ppm(dump_path, d, w, h, p);
+}
+static void write_ppm(const char* path, const void* d, unsigned w, unsigned h, size_t p)
+{
+ FILE* f = fopen(path, "wb"); unsigned y, x;
  if(!f) return;
  fprintf(f, "P6\n%u %u\n255\n", w, h);
  for(y = 0; y < h; y++) { const uint32_t* row = (const uint32_t*)((const char*)d + y * p);
@@ -257,12 +273,20 @@ static void wav_header(FILE* f, unsigned rate, unsigned long frames)
 static void audio_cb(int16_t l, int16_t r) { (void)l;(void)r; }
 static void input_poll_cb(void) {}
 static long press_frame = -1; static unsigned press_id;
+/* RUNNER_INPUT holds: button `id` on port 0 for frames [from, from + len). */
+static struct { long from, len; unsigned id; } holds[64]; static int nholds;
 static int16_t input_state_cb(unsigned port, unsigned dev, unsigned idx, unsigned id)
 {
+ int16_t mask = 0; int k;
  (void)dev;(void)idx;
- if(port || press_frame < 0 || (long)frames_run < press_frame || (long)frames_run >= press_frame + 10) return 0;
- if(id == RETRO_DEVICE_ID_JOYPAD_MASK) return (int16_t)(1 << press_id);
- return id == press_id;
+ if(port) return 0;
+ if(press_frame >= 0 && (long)frames_run >= press_frame && (long)frames_run < press_frame + 10)
+  mask |= (int16_t)(1 << press_id);
+ for(k = 0; k < nholds; k++)
+  if((long)frames_run >= holds[k].from && (long)frames_run < holds[k].from + holds[k].len)
+   mask |= (int16_t)(1 << holds[k].id);
+ if(id == RETRO_DEVICE_ID_JOYPAD_MASK) return mask;
+ return (mask >> id) & 1;
 }
 
 #define SYM(name) name##_t p_##name = (name##_t)dlsym(h, #name); if(!p_##name) { fprintf(stderr, "missing %s\n", #name); return 1; }
@@ -324,6 +348,26 @@ int main(int argc, char** argv)
  if(!getenv("RUNNER_SYSDIR")) sysdir = "Z:\\home\\claude\\sys";
 #endif
  dump_path = getenv("RUNNER_DUMP");
+ if(getenv("RUNNER_SHOTS"))
+ {
+  /* DIR:N - every Nth frame to DIR/<frame>.ppm */
+  char* spec = strdup(getenv("RUNNER_SHOTS")); char* c = strrchr(spec, ':');
+  if(c) { *c = 0; shot_every = strtoul(c + 1, NULL, 10); shot_dir = spec; }
+ }
+ if(getenv("RUNNER_INPUT"))
+ {
+  /* FROM:LEN:BUTTON,... - BUTTON is a RETRO_DEVICE_ID_JOYPAD_* number */
+  const char* q = getenv("RUNNER_INPUT");
+  while(*q && nholds < 64)
+  {
+   holds[nholds].from = strtol(q, (char**)&q, 10); if(*q == ':') q++;
+   holds[nholds].len  = strtol(q, (char**)&q, 10); if(*q == ':') q++;
+   holds[nholds].id   = (unsigned)strtoul(q, (char**)&q, 10);
+   nholds++;
+   while(*q && *q != ',') q++;
+   if(*q == ',') q++;
+  }
+ }
  frame_hash = getenv("RUNNER_FRAME_HASH") != NULL;
  lend_every = getenv("RUNNER_LEND") ? atoi(getenv("RUNNER_LEND")) : 0;
  lend_pad   = getenv("RUNNER_LEND_PAD") ? atoi(getenv("RUNNER_LEND_PAD")) : 0;
