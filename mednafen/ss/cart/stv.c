@@ -301,9 +301,10 @@ bool CART_STV_ReadROMFromDir(void *dir, const char *fname, uint8_t *dst, uint32_
       log_cb(RETRO_LOG_ERROR, "ST-V: ROM image path too long (rom_dir + \"%s\")\n", fname);
       return false;
    }
+   /* Read once, whole: straight from the descriptor, no stream buffer. */
    fp = filestream_open(fpath,
                         RETRO_VFS_FILE_ACCESS_READ,
-                        RETRO_VFS_FILE_ACCESS_HINT_NONE);
+                        RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
    if(!fp)
    {
       log_cb(RETRO_LOG_ERROR, "ST-V: cannot open ROM image file \"%s\"\n", fpath);
@@ -317,6 +318,35 @@ bool CART_STV_ReadROMFromDir(void *dir, const char *fname, uint8_t *dst, uint32_
       return false;
    }
    return true;
+}
+
+const uint8_t *CART_STV_ViewROMFromDir(void *dir, const char *fname, uint32_t size, void **hold)
+{
+   char           fpath[4096];
+   RFILE         *fp;
+   const uint8_t *map;
+   int64_t        len = 0;
+
+   if(!JoinPath(fpath, sizeof(fpath), (const char*)dir, fname))
+      return NULL;
+   if(!(fp = filestream_open(fpath,
+                             RETRO_VFS_FILE_ACCESS_READ,
+                             RETRO_VFS_FILE_ACCESS_HINT_FREQUENT_ACCESS)))
+      return NULL;
+   /* No mapping here, or the file is short: read_rom reports it. */
+   if(!(map = filestream_get_mapped_ptr(fp, &len)) || len < (int64_t)size)
+   {
+      filestream_close(fp);
+      return NULL;
+   }
+   *hold = fp;
+   return map;
+}
+
+void CART_STV_UnviewROMFromDir(void *dir, void *hold)
+{
+   (void)dir;
+   filestream_close((RFILE*)hold);
 }
 
 /* Fills the cart ROM with 0xFF, except where a 16-bit ROM file or its
@@ -429,8 +459,14 @@ bool CART_STV_Init(struct CartInfo *c, const struct STVROMSource *rom_src, const
       {
          /* Byte-interleaved into 16-bit ROM: one source byte per 16-bit
             ROM slot, big-endian high byte. */
-         uint32_t j;
-         if(!stv_byte_buf)
+         uint32_t       j;
+         const uint8_t *src  = NULL;
+         void          *hold = NULL;
+
+         /* Spread from where the file already sits, if it can be lent. */
+         if(rom_src->view_rom)
+            src = rom_src->view_rom(rom_src->ctx, rle->fname, rle->size, &hold);
+         if(!src && !stv_byte_buf)
          {
             size_t k;
             for(k = i; k < sizeof(sgi->rom_layout) / sizeof(sgi->rom_layout[0]) && sgi->rom_layout[k].size; k++)
@@ -443,18 +479,24 @@ bool CART_STV_Init(struct CartInfo *c, const struct STVROMSource *rom_src, const
                goto fail;
             }
          }
-         if(!rom_src->read_rom(rom_src->ctx, rle->fname, stv_byte_buf, rle->size))
-            goto fail;
+         if(!src)
+         {
+            if(!rom_src->read_rom(rom_src->ctx, rle->fname, stv_byte_buf, rle->size))
+               goto fail;
+            src = stv_byte_buf;
+         }
          for(j = 0; j < rle->size; j++)
          {
             const uint32_t dst_off = rle->offset + (j << 1);
             /* ne16_wbo_be<uint8_t>(ROM, offs, tmp) folded. */
 #ifdef MSB_FIRST
-            ((uint8_t*)ROM)[dst_off] = stv_byte_buf[j];
+            ((uint8_t*)ROM)[dst_off] = src[j];
 #else
-            ((uint8_t*)ROM)[dst_off ^ 1] = stv_byte_buf[j];
+            ((uint8_t*)ROM)[dst_off ^ 1] = src[j];
 #endif
          }
+         if(src != stv_byte_buf && rom_src->unview_rom)
+            rom_src->unview_rom(rom_src->ctx, hold);
       }
       else
       {

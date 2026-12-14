@@ -4,7 +4,8 @@
  *   stv_rom_load_test check DIR ZIP  loads them both ways
  *
  * tools/check_lockfree.py zips DIR's files in between, some stored
- * and some deflated.  The layout has a byte-interleaved ROM and its
+ * and some deflated, and both sources are also tried lending the
+ * byte-interleaved file in place.  The layout has a byte-interleaved ROM and its
  * mirror, 16-bit LE and BE ROMs, and a file longer than its slot.
  * The whole cart must read back through CART_STV_PeekROM as the files'
  * bytes in the layout's order, and 0xFF everywhere else, both ways. */
@@ -20,6 +21,7 @@
 #include "../mednafen/ss/cart/stv.h"
 
 bool stv_zip_read_rom(void *ctx, const char *fname, uint8_t *dst, uint32_t size);
+const uint8_t *stv_zip_view_rom(void *ctx, const char *fname, uint32_t size, void **hold);
 
 static const struct STVGameInfo stv_test_game =
 {
@@ -138,16 +140,46 @@ int main(int argc, char **argv)
    if (argc != 4 || strcmp(argv[1], "check"))
       return 1;
 
+   /* Each source read whole, then with the byte-interleaved file lent
+    * in place: mapped from the directory, stored in the zip. */
+   memset(&src, 0, sizeof(src));
    src.read_rom = CART_STV_ReadROMFromDir;
    src.ctx      = argv[2];
    if ((r = stv_test_check(&src, "directory")))
       return r;
+   src.view_rom   = CART_STV_ViewROMFromDir;
+   src.unview_rom = CART_STV_UnviewROMFromDir;
+   {
+      void          *hold = NULL;
+      const uint8_t *lent = CART_STV_ViewROMFromDir(argv[2], "prg.13", 0x10000, &hold);
+      if (!lent)
+      {
+         printf("stv_rom_load_test: the directory's prg.13 was not lent\n");
+         return 7;
+      }
+      CART_STV_UnviewROMFromDir(argv[2], hold);
+   }
+   if ((r = stv_test_check(&src, "directory, lent")))
+      return r;
 
    if (!zip_open(&za, argv[3]))
       return 5;
+   memset(&src, 0, sizeof(src));
    src.read_rom = stv_zip_read_rom;
    src.ctx      = &za;
    r = stv_test_check(&src, "zip");
+   if (!r)
+   {
+      void *hold = NULL;
+      if (!stv_zip_view_rom(&za, "prg.13", 0x10000, &hold))
+      {
+         printf("stv_rom_load_test: the zip's stored prg.13 was not lent\n");
+         zip_close(&za);
+         return 8;
+      }
+      src.view_rom = stv_zip_view_rom;
+      r = stv_test_check(&src, "zip, lent");
+   }
    zip_close(&za);
    if (r)
       return r;

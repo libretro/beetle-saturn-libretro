@@ -884,6 +884,20 @@ bool stv_zip_read_rom(void *ctx, const char *fname, uint8_t *dst, uint32_t size)
    return true;
 }
 
+/* view_rom over an open ST-V zip: a stored entry, in the archive's
+ * mapping.  Not static: tools/stv_rom_load_test.c loads through it. */
+const uint8_t *stv_zip_view_rom(void *ctx, const char *fname, uint32_t size, void **hold);
+const uint8_t *stv_zip_view_rom(void *ctx, const char *fname, uint32_t size, void **hold)
+{
+   zip_archive            *za = (zip_archive*)ctx;
+   const struct zip_entry *ze = zip_find(za, fname);
+
+   (void)hold;
+   if (!ze || ze->uncompressed_size < size)
+      return NULL;
+   return zip_view(za, ze);
+}
+
 /* Opens `zip_path` into `za` and identifies its ST-V game.  On success
  * the archive stays open for stv_zip_read_rom; the caller closes it. */
 static const struct STVGameInfo* identify_stv_zip_content(
@@ -1048,8 +1062,10 @@ static bool MDFNI_LoadGame(const char *name)
             cpucache_emumode  = CPUCACHE_EMUMODE_FULL;
             horrible_hacks    = 0;
 
-            stv_src.read_rom  = stv_zip_read_rom;
-            stv_src.ctx       = &stv_za;
+            stv_src.read_rom   = stv_zip_read_rom;
+            stv_src.view_rom   = stv_zip_view_rom;
+            stv_src.unview_rom = NULL;
+            stv_src.ctx        = &stv_za;
 
             /* main_fname is for log/error context only (cart/stv.c
              * walks rom_layout independently); pass rom_layout[0].fname
@@ -1112,8 +1128,10 @@ static bool MDFNI_LoadGame(const char *name)
 
                struct STVROMSource stv_src;
 
-               stv_src.read_rom = CART_STV_ReadROMFromDir;
-               stv_src.ctx      = dir_buf;
+               stv_src.read_rom   = CART_STV_ReadROMFromDir;
+               stv_src.view_rom   = CART_STV_ViewROMFromDir;
+               stv_src.unview_rom = CART_STV_UnviewROMFromDir;
+               stv_src.ctx        = dir_buf;
 
                if (InitCommon(apply_cpucache_override(cpucache_emumode), horrible_hacks, cart_type,
                               region, &stv_src, base, sgi))

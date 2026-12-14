@@ -79,6 +79,11 @@ const struct zip_entry *zip_find(const zip_archive *za, const char *name);
  * the central directory recorded.  Returns true on success. */
 bool zip_extract(zip_archive *za, const struct zip_entry *e, uint8_t *dst);
 
+/* Lend a STORED entry's bytes where they sit in the archive's mapping,
+ * after checking its CRC-32.  NULL when the entry is compressed or the
+ * archive is not mapped: extract it instead.  Valid until zip_close. */
+const uint8_t *zip_view(zip_archive *za, const struct zip_entry *e);
+
 /* Extract only the first `len` bytes of `e` (len <= uncompressed_size)
  * into `dst`, decoding no further.  The entry's CRC-32 covers the whole
  * entry, so it is not checked here. */

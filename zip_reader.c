@@ -480,6 +480,30 @@ bool zip_extract_head(zip_archive *za, const struct zip_entry *e,
    return extract_first(za, e, dst, len);
 }
 
+const uint8_t *zip_view(zip_archive *za, const struct zip_entry *e)
+{
+   int64_t        map_len = 0;
+   const uint8_t *map;
+   uint64_t       data;
+
+   if (!za || !za->fp || !e || e->method != METHOD_STORED
+         || e->compressed_size != e->uncompressed_size)
+      return NULL;
+   if (!(map = filestream_get_mapped_ptr(za->fp, &map_len)))
+      return NULL;
+   if ((uint64_t)e->local_header_offset + 30 > (uint64_t)map_len
+         || read_le32(map + e->local_header_offset) != ZIP_SIG_LFH)
+      return NULL;
+   data = (uint64_t)e->local_header_offset + 30
+        + read_le16(map + e->local_header_offset + 26)
+        + read_le16(map + e->local_header_offset + 28);
+   if (data + e->uncompressed_size > (uint64_t)map_len)
+      return NULL;
+   if (encoding_crc32(0, map + data, e->uncompressed_size) != e->crc32)
+      return NULL;
+   return map + data;
+}
+
 bool zip_extract(zip_archive *za, const struct zip_entry *e, uint8_t *dst)
 {
    if (!e || !extract_first(za, e, dst, e->uncompressed_size))

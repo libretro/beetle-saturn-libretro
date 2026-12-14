@@ -54,6 +54,10 @@ bool CART_STV_Init(struct CartInfo* c, const struct STVROMSource* rom_src, const
 // STVROMSource reader for ROM files in a directory: `dir` is the
 // directory's path, a trailing slash allowed.
 bool CART_STV_ReadROMFromDir(void* dir, const char* fname, uint8_t* dst, uint32_t size) MDFN_COLD;
+// view_rom / unview_rom for the same: the file's mapping, where it can
+// be mapped.
+const uint8_t* CART_STV_ViewROMFromDir(void* dir, const char* fname, uint32_t size, void** hold) MDFN_COLD;
+void CART_STV_UnviewROMFromDir(void* dir, void* hold) MDFN_COLD;
 
 // Peek a byte from STV ROM, byte-addressed.  Used by stvio.c's InitEEPROM
 // to read the game's onboard ROM header for cabinet detection.
