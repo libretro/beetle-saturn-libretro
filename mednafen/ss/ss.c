@@ -1907,6 +1907,53 @@ static struct EmulateSpecStruct* espec;
 static bool                      AllowMidSync;
 static int32_t                   cur_clock_div;
 
+/* The link cable's clock, in master cycles: CPU timestamps restart every
+ * frame and their unit follows the horizontal resolution (cur_clock_div is
+ * 61 or 65), master cycles do neither.
+ *
+ * Every frame spans the same number of link ticks, SS_LinkFrameSpan(), which
+ * the link interface asks of a core whose port is attached: a Saturn frame's
+ * own length follows its video mode (an interlaced field is a line short, PAL
+ * is longer) and the CPU overshoots the end by an instruction or a block. The
+ * link clock runs 1:1 with the master clock through a frame and jumps to the
+ * next edge at its end; no frame is as long as the span, a fortieth of a
+ * second, so timing between two consoles is exact within a frame and only the
+ * gap at its end has no length. */
+static uint64_t                  link_frame_base;
+
+int32_t SS_ClockDiv(void)
+{
+ return cur_clock_div ? cur_clock_div : 61;
+}
+
+uint64_t SS_LinkClockRate(void)
+{
+ return (uint64_t)(EmulatedSS.MasterClock >> 32);
+}
+
+uint64_t SS_LinkFrameSpan(void)
+{
+ return SS_LinkClockRate() / 40;
+}
+
+uint64_t SS_LinkFrameBase(void)
+{
+ return link_frame_base;
+}
+
+uint64_t SS_LinkClock(int32_t ts)
+{
+ const uint64_t span = SS_LinkFrameSpan();
+ uint64_t off;
+
+ if(ts < 0)
+  ts = 0;
+ off = (uint64_t)ts * (uint64_t)SS_ClockDiv();
+ if(off >= span)
+  off = span - 1;
+ return link_frame_base + off;
+}
+
 static INLINE void UpdateSMPCInput(const sscpu_timestamp_t timestamp)
 {
  int32_t elapsed_time;
@@ -1978,6 +2025,8 @@ void Emulate(struct EmulateSpecStruct* espec_arg)
  assert(end_ts >= 0);
 
  ForceEventUpdates(end_ts);
+
+ link_frame_base += SS_LinkFrameSpan();
 
  SMPC_EndFrame(espec, end_ts);
 

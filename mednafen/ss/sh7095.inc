@@ -120,6 +120,8 @@ static void SH7095_OnChipRegWrite_u32(SH7095* z, uint32_t A, uint32_t V);
 static uint8_t  SH7095_Cache_ReadDataArray_u8 (SH7095* z, uint32_t A);
 static uint16_t SH7095_Cache_ReadDataArray_u16(SH7095* z, uint32_t A);
 static uint32_t SH7095_Cache_ReadDataArray_u32(SH7095* z, uint32_t A);
+
+#include "sh7095_sci.inc"
 static uint32_t SH7095_Cache_ReadAddressArray (SH7095* z, uint32_t A);
 static void SH7095_DIVU_S32_S32(SH7095* z);
 static void SH7095_DIVU_S64_S32(SH7095* z);
@@ -545,6 +547,12 @@ void SH7095_AdjustTS(SH7095* z, int32_t delta)
  z->FRT.lastts += delta;
 
 #define ATSD(v) v = ((sscpu_timestamp_t)(-1000000) > (sscpu_timestamp_t)(v + (delta)) ? (sscpu_timestamp_t)(-1000000) : (sscpu_timestamp_t)(v + (delta)))
+ /* Floored like the others: an idle port's tx_end otherwise sinks a frame's
+  * cycles every frame, until it wraps, and a state load clamps it -- so a run
+  * that loaded a state and one that did not held different values, and the
+  * whole-state hash told them apart. */
+ ATSD(z->SCI.tx_end);
+ ATSD(z->SCI.poll_ts);
  ATSD(z->DMA_Timestamp);
  ATSD(z->DMA_SGEndTimestamp);
 
@@ -568,7 +576,8 @@ void SH7095_AdjustTS(SH7095* z, int32_t delta)
 // de=1, dme=1, te=0, nmif=0, ae=0
 static INLINE bool SH7095_DMA_RunCond(SH7095* z, unsigned ch)
 {
- return ((z->DMAOR & 0x07) == 0x01) && ((z->DMACH[ch].CHCR & 0x03) == 0x01);
+ /* ...and, for a channel the SCI paces (DRCR RXI/TXI), a request asserted. */
+ return ((z->DMAOR & 0x07) == 0x01) && ((z->DMACH[ch].CHCR & 0x03) == 0x01) && SH7095_SCI_DMARequest(z, ch);
 }
 
 static bool SH7095_DMA_InBurst(SH7095* z)
@@ -616,8 +625,17 @@ static INLINE void SH7095_DMA_DoTransfer(SH7095* z, unsigned ch)
 	{
 	 uint8_t buffer;
 
-	 buffer = SH7095_BSC_BusRead_u8(z, sar & 0x07FFFFFF, false, &z->DMA_Timestamp);
-	 SH7095_BSC_BusWrite_u8(z, dar & 0x07FFFFFF, buffer, false, &z->DMA_Timestamp);
+	 /* FFFFFE00-05 is the SCI, which a channel it paces reads (RDR) or writes
+	  * (TDR). Masked to the external bus it would miss the port entirely. */
+	 if(sci_enabled && (sar & 0xFFFFFFF8) == 0xFFFFFE00 && (sar & 7) < 6)
+	  buffer = SH7095_SCI_DMARead(z, sar & 7);
+	 else
+	  buffer = SH7095_BSC_BusRead_u8(z, sar & 0x07FFFFFF, false, &z->DMA_Timestamp);
+
+	 if(sci_enabled && (dar & 0xFFFFFFF8) == 0xFFFFFE00 && (dar & 7) < 6)
+	  SH7095_SCI_DMAWrite(z, dar & 7, buffer);
+	 else
+	  SH7095_BSC_BusWrite_u8(z, dar & 0x07FFFFFF, buffer, false, &z->DMA_Timestamp);
 
 	 sar += ainc[0][sm];
  	 dar += ainc[0][dm];
@@ -956,6 +974,8 @@ static void SH7095_FRT_WDT_Recalc_NET(SH7095* z)
   if((wdt_rt) < rt) rt = (wdt_rt);
  }
 
+ rt = SH7095_SCI_NextRT(z, rt);
+
  assert(rt > 0);
 
  z->FRT_WDT_NextTS = z->timestamp + rt;
@@ -968,6 +988,8 @@ static void SH7095_FRT_WDT_Update(SH7095* z)
  uint32_t clocks = z->timestamp - z->FRT.lastts;
 
  z->FRT.lastts = z->timestamp;
+
+ SH7095_SCI_Update(z);
 
  //
  //
@@ -1220,6 +1242,9 @@ static void SH7095_SCI_Reset(SH7095* z)
  //
  z->SCI.RSR = 0x00;
  z->SCI.TSR = 0x00;
+ z->SCI.tx_state = SH7095_SCI_TX_IDLE;
+ z->SCI.tx_end = z->timestamp;
+ z->SCI.poll_ts = z->timestamp;
 
  SH7095_RecalcPendingIntPEX(z);
 }
@@ -1378,6 +1403,12 @@ static NO_INLINE MDFN_HOT void SH7095_OnChipRegWrite_u8(SH7095* z, uint32_t A, u
   switch(A & 0xFF)
   {
    default:
+	break;
+
+   /* SCI: SMR, BRR, SCR, TDR, SSR, RDR */
+   case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05:
+	if(sci_enabled)
+	 SH7095_SCI_WriteReg(z, A & 0xFF, V);
 	break;
 
    //
@@ -2423,6 +2454,11 @@ static INLINE uint8_t SH7095_OnChipRegRead_INLINE_u8(SH7095* z, uint32_t A)
   switch(Am)
   {
    default:
+	break;
+
+   case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05:
+	if(sci_enabled)
+	 ret = SH7095_SCI_ReadReg(z, Am);
 	break;
 
    //
@@ -4592,6 +4628,19 @@ static INLINE uint8_t SH7095_GetPendingInt(SH7095* z, uint8_t* vecnum_out)
  //
  //
  //
+ {
+  unsigned sci_vec;
+
+  if(SH7095_SCI_PendingInt(z, &sci_vec))
+  {
+   if((tmp_ipr = ((z->IPRB >> 12) & 0xF)) > ipr)
+   {
+    ipr = tmp_ipr;
+    vecnum = sci_vec;
+   }
+  }
+ }
+
  const uint32_t frt_ip_tmp = (z->FRT.FTCSR & z->FRT.TIER & 0x8E);
  if(frt_ip_tmp && (tmp_ipr = ((z->IPRB >> 8) & 0xF)) > ipr)
  {
@@ -5543,6 +5592,9 @@ void SH7095_StateAction(SH7095* z, StateMem* sm, const unsigned load, const bool
 
   SFVARN(z->SCI.RSR, "SCI.RSR"),
   SFVARN(z->SCI.TSR, "SCI.TSR"),
+  SFVARN(z->SCI.tx_state, "SCI.tx_state"),
+  SFVARN(z->SCI.tx_end, "SCI.tx_end"),
+  SFVARN(z->SCI.poll_ts, "SCI.poll_ts"),
 
   SFVARN(z->ExtHalt,    "ExtHalt"),
   SFVARN(z->ExtHaltDMA, "ExtHaltDMA"),
@@ -5721,6 +5773,11 @@ void SH7095_PostStateLoad(SH7095* z, const unsigned state_version, const bool re
    * below cannot dangle. */
   z->timestamp = (z->timestamp < -1000000) ? -1000000 : (z->timestamp > 1000000) ? 1000000 : z->timestamp;
   z->FRT.lastts = (z->FRT.lastts < -1000000) ? -1000000 : (z->FRT.lastts > 1000000) ? 1000000 : z->FRT.lastts;
+  z->SCI.tx_end = (z->SCI.tx_end < -1000000) ? -1000000 : (z->SCI.tx_end > 1000000) ? 1000000 : z->SCI.tx_end;
+  /* Saved, not reset: when the link driver next meets the bus is part of the
+   * machine, and a load that moved it moved FRT_WDT_NextTS with it. */
+  z->SCI.poll_ts = (z->SCI.poll_ts < -1000000) ? -1000000 : (z->SCI.poll_ts > 1000000) ? 1000000 : z->SCI.poll_ts;
+  if(z->SCI.tx_state > SH7095_SCI_TX_CLOCKING_RX) z->SCI.tx_state = SH7095_SCI_TX_IDLE;
   z->DMA_Timestamp = (z->DMA_Timestamp < -1000000) ? -1000000 : (z->DMA_Timestamp > 1000000) ? 1000000 : z->DMA_Timestamp;
   z->DMA_SGEndTimestamp = (z->DMA_SGEndTimestamp < -1000000) ? -1000000 : (z->DMA_SGEndTimestamp > 1000000) ? 1000000 : z->DMA_SGEndTimestamp;
 
