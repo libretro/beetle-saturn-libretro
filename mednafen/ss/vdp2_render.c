@@ -1792,15 +1792,10 @@ static void FetchVCScroll(const unsigned w)
  uint32_t vcaddr = VCScrollAddr & 0x3FFFE;
  uint32_t base[2];
  unsigned inc[8];
- uint8_t VRMVCPCache[4][8];
+ const uint8_t* vcs_vcp_by_bank[4];	/* Each bank's cycle pattern, lent from VCPRegs. */
 
  for(unsigned bank = 0; bank < 4; bank++)
- {
-  //unsigned brm[4];
-  //brm[bank] = bank & (2 | ((VRAM_Mode >> (bank >> 1)) & 1));
-  const unsigned esb = bank & (2 | ((VRAM_Mode >> (bank >> 1)) & 1));
-  memcpy(VRMVCPCache[bank], VCPRegs[esb], 8);
- }
+  vcs_vcp_by_bank[bank] = VCPRegs[bank & (2 | ((VRAM_Mode >> (bank >> 1)) & 1))];
 
  for(unsigned n = 0; n < 2; n++)
   base[n] = CurYScrollIF[n] + YCoordAccum[n];
@@ -1811,7 +1806,7 @@ static void FetchVCScroll(const unsigned w)
 
   for(unsigned bank = 0; bank < 4; bank++)
   {
-   const unsigned act = VRMVCPCache[bank][cyc];
+   const unsigned act = vcs_vcp_by_bank[bank][cyc];
 
    do_inc |= vcon[0] & (act == VCP_NBG0_VCS);
    do_inc |= vcon[1] & (act == VCP_NBG1_VCS);
@@ -1824,7 +1819,7 @@ static void FetchVCScroll(const unsigned w)
  {
   for(unsigned cyc = 0; cyc < max_cyc; cyc++)
   {
-   const unsigned act = VRMVCPCache[vcaddr >> 16][cyc];
+   const unsigned act = vcs_vcp_by_bank[vcaddr >> 16][cyc];
 
    // NBG0
    if(vcon[0])
