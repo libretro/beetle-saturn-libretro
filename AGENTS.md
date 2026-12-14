@@ -72,11 +72,12 @@ ever edited in this core.
 - `sh tools/vdp2_slot_test.sh` - NBG0's bitmap reads by VRAM cycle
   pattern slot, needing no BIOS or content: tools/vdp2_slot_bios.s shows
   a bitmap across VRAM-A and VRAM-B with each bank's reads in different
-  slots, at 640 and 352 wide. A bank read in later slots fetches ahead
-  along the line, so each case writes that bank's lines further on and
-  must show the picture of the same bitmap written plainly and read in
-  T0 T1. Any change to how vdp2_render.c fetches NBG0's or NBG1's
-  character or bitmap data runs it.
+  slots. At 640 wide a bank on the other chip from the layer's first read,
+  read in later slots, fetches ahead along the line, so each such case
+  writes that bank's lines further on and must show the picture of the
+  same bitmap written plainly and read in T0 T1. Halves of one split chip
+  and the 352-wide cases read in place. Any change to how vdp2_render.c
+  fetches NBG0's or NBG1's character or bitmap data runs it.
 - `sh tools/sched_exactness_test.sh GAME [FRAMES]` - the exact
   shortcuts: in ss.c the idle DMA polls and the sound event outside the
   event list, in scsp.inc the silent-slot path, in sh7095.inc the FRC

@@ -318,95 +318,125 @@ struct TileFetcher_NonRot
  uint32_t adj_map_regs[4];
  TILEFETCHER_FIELDS_POSTARR;
 
- /* Character/bitmap data by access slot, see TileFetcher_NonRot_SlotSetup(). */
+ /* Bitmap data by access slot, see TileFetcher_NonRot_SlotSetup(). */
  uint8_t  cg_fix;		/* Banks, a bit each, whose data is not read in place. */
  uint8_t  cg_zoom;		/* Reads a cycle against no reduction: 1, 2 or 4. */
- uint8_t  cg_offs[4][8];	/* By bank and its k-th read: 32-bit units fetched ahead. */
- uint16_t cg_buf[16];		/* A cell row as the layer shows it. */
+ const uint8_t (*cg_offs)[8];	/* By bank and its k-th read: 32-bit units fetched ahead, lent from VDP2REND_SlotTab. */
+ uint16_t cg_buf[16];		/* A cell's line of pixels, gathered when it is not contiguous in VRAM. */
 };
 
 /*
- Character and bitmap data by access slot, NBG0 and NBG1.
+ Bitmap data by access slot, NBG0 and NBG1, in the hi-res modes.
 
- Where a layer's character/bitmap reads sit in the VRAM cycle patterns moves what the layer
- shows:
+ Where a bitmap layer's reads sit in the VRAM cycle patterns can move what it shows:
 
- - Number the slots the layer reads character/bitmap data in, across the banks, in cycle
-   order: T0 to T3 in the hi-res modes, T4 to T7 then T0 to T3 in the others.  A slot used in
-   several banks takes one number.  Pattern name reads, vertical cell scroll reads and other
-   layers' reads are not counted.
- - A bank's k-th read fetches the 32-bit unit ((number - k) mod 4) ahead of the one in turn.
-   A bank is a half where RAMCTL splits it, each half counting its own reads.
- - A bitmap takes the unit that far along its line.  A cell takes it from its own row of the
-   character, wrapping, so a 16-colour cell never changes.
+ - Number the slots T0 to T3 the layer reads bitmap data in, across the banks.  A slot used
+   in several banks takes one number.  Other reads are not counted.
+ - The VRAM chip (A or B) of the layer's first read reads in place.  On the other chip a
+   bank's k-th read fetches the 32-bit unit ((number - k) mod 4) ahead along the line.  A
+   bank is a half where RAMCTL splits it, each half counting its own reads.
 
+ Halves of one chip read out of phase do not shift, nor do cell layers or the low-res modes
+ (3D Baseball's nameplates, Dark Savior's title screen; Ymir's VRAM access notes).
  NBG2 and NBG3 are not handled here.
 */
-static void TileFetcher_NonRot_SlotSetup(struct TileFetcher_NonRot* self, const unsigned n)
+static uint32_t VDP2REND_SlotGen = 1;	/* Moves on with every register write and reset. */
+static struct
 {
- const bool hires = (bool)(HRes & 0x6);
- const unsigned slots = hires ? 4 : 8;
+ uint32_t gen;
+ uint8_t  cg_okm;
+ uint8_t  fix;
+ uint8_t  offs[4][8];
+} VDP2REND_SlotTab[2];
+
+static void TileFetcher_NonRot_SlotSetup(struct TileFetcher_NonRot* self, const unsigned n, const bool bmen)
+{
  const unsigned zm = (n < 2) ? ((ZMCTL >> (n << 3)) & 0x3) : 0;
- uint8_t number[8];
- unsigned count = 0;
+ unsigned cg_okm, bank, ac;
 
  self->cg_fix = 0;
  self->cg_zoom = (zm & 2) ? 4 : ((zm & 1) ? 2 : 1);
- memset(self->cg_offs, 0, sizeof(self->cg_offs));
 
- if(n >= 2)
+ if(n >= 2 || !bmen || !(HRes & 0x6))
   return;
 
- for(unsigned i = 0; i < slots; i++)
- {
-  const unsigned ac = hires ? i : ((i + 4) & 7);
-  bool used = false;
+ cg_okm = self->cg_ok[0] | (self->cg_ok[1] << 1) | (self->cg_ok[2] << 2) | (self->cg_ok[3] << 3);
 
-  for(unsigned bank = 0; bank < 4; bank++)
+ if(VDP2REND_SlotTab[n].gen != VDP2REND_SlotGen || VDP2REND_SlotTab[n].cg_okm != cg_okm)
+ {
+  uint8_t number[4];
+  unsigned count = 0;
+  unsigned first_chip = 2;	/* 2: no read yet */
+
+  memset(VDP2REND_SlotTab[n].offs, 0, sizeof(VDP2REND_SlotTab[n].offs));
+  VDP2REND_SlotTab[n].fix = 0;
+
+  for(ac = 0; ac < 4; ac++)
+  {
+   bool used = false;
+
+   for(bank = 0; bank < 4; bank++)
+   {
+    const unsigned esb = bank & (2 | ((VRAM_Mode >> (bank >> 1)) & 1));
+
+    if(((cg_okm >> bank) & 1) && VCPRegs[esb][ac] == (VCP_NBG0_CG + n))
+    {
+     if(first_chip == 2)
+      first_chip = bank >> 1;
+     used = true;
+    }
+   }
+
+   number[ac] = count;
+   count += used;
+  }
+
+  for(bank = 0; bank < 4; bank++)
   {
    const unsigned esb = bank & (2 | ((VRAM_Mode >> (bank >> 1)) & 1));
+   unsigned k = 0;
 
-   used |= self->cg_ok[bank] && VCPRegs[esb][ac] == (VCP_NBG0_CG + n);
-  }
-
-  number[ac] = count;
-  count += used;
- }
-
- for(unsigned bank = 0; bank < 4; bank++)
- {
-  const unsigned esb = bank & (2 | ((VRAM_Mode >> (bank >> 1)) & 1));
-  unsigned k = 0;
-
-  if(!self->cg_ok[bank])
-   continue;
-
-  for(unsigned i = 0; i < slots; i++)
-  {
-   const unsigned ac = hires ? i : ((i + 4) & 7);
-
-   if(VCPRegs[esb][ac] != (VCP_NBG0_CG + n))
+   if(!((cg_okm >> bank) & 1) || (bank >> 1) == first_chip)
     continue;
 
-   self->cg_offs[bank][k] = (number[ac] - k) & 3;
+   for(ac = 0; ac < 4; ac++)
+   {
+    if(VCPRegs[esb][ac] != (VCP_NBG0_CG + n))
+     continue;
 
-   if(self->cg_offs[bank][k])
-    self->cg_fix |= 1U << bank;
+    VDP2REND_SlotTab[n].offs[bank][k] = (number[ac] - k) & 3;
 
-   k++;
+    if(VDP2REND_SlotTab[n].offs[bank][k])
+     VDP2REND_SlotTab[n].fix |= 1U << bank;
+
+    k++;
+   }
   }
+
+  VDP2REND_SlotTab[n].gen = VDP2REND_SlotGen;
+  VDP2REND_SlotTab[n].cg_okm = cg_okm;
  }
+
+ self->cg_fix = VDP2REND_SlotTab[n].fix;
+ self->cg_offs = VDP2REND_SlotTab[n].offs;
 }
 
-/* Rebuilds the fetched cell row in cg_buf as the layer shows it, see
- * TileFetcher_NonRot_SlotSetup().  Off the fast path: reached only for a bank in cg_fix. */
-static NO_INLINE void TileFetcher_NonRot_Fix(struct TileFetcher_NonRot* self, const unsigned bpp, const bool bmen, const uint32_t ix, const uint32_t iy)
+/* Points tile_vrb at the cell's bitmap data as the layer shows it, see
+ * TileFetcher_NonRot_SlotSetup(): lent in place from VRAM when it is contiguous there,
+ * gathered into cg_buf when not.  Off the fast path: reached only for a bank in cg_fix. */
+static NO_INLINE void TileFetcher_NonRot_Fix(struct TileFetcher_NonRot* self, const unsigned bpp, const uint32_t ix, const uint32_t iy)
 {
  const unsigned units = bpp >> 2;	/* 32-bit units in 8 pixels */
+ const unsigned ppu = 32 / bpp;	/* Pixels a unit */
  const unsigned kmask = ((units * self->cg_zoom) - 1) & 7;
  const unsigned kbase = (ix >> 3) * units;
+ const uint32_t xmask = self->BMWMask | 7;
+ const uint32_t line = (iy & self->BMHMask) << self->BMWShift;
  const uint16_t* const row = self->tile_vrb;
- unsigned bank;
+ const uint8_t* offs;
+ unsigned bank, j, off0;
+ bool uniform = true;
+ uint32_t x0;
 
  if(row == DummyTileNT)
   return;
@@ -416,43 +446,43 @@ static NO_INLINE void TileFetcher_NonRot_Fix(struct TileFetcher_NonRot* self, co
  if(!((self->cg_fix >> bank) & 1))
   return;
 
- if(bmen)
+ offs = self->cg_offs[bank];
+ off0 = offs[kbase & kmask];
+
+ for(j = 1; j < units; j++)
+  uniform &= (offs[(kbase + j) & kmask] == off0);
+
+ x0 = ((ix &~ 0x7) + (off0 * ppu)) & xmask;
+
+ /* One offset across the cell, no wrap along the line or VRAM: lend. */
+ if(uniform && x0 + 7 <= xmask)
  {
-  const unsigned ppu = 32 / bpp;	/* Pixels a unit */
-  const uint32_t xmask = self->BMWMask | 7;
-  const uint32_t line = (iy & self->BMHMask) << self->BMWShift;
+  const uint32_t addr0 = self->BMOffset + (((x0 + line) * bpp) >> 4);
 
-  for(unsigned j = 0; j < units; j++)
+  if(addr0 + (units << 1) <= 0x40000)
   {
-   const unsigned off = self->cg_offs[bank][(kbase + j) & kmask];
-   const uint32_t x = ((ix &~ 0x7) + ((j + off) * ppu)) & xmask;
-   const uint32_t addr = self->BMOffset + (((x + line) * bpp) >> 4);
-
-   self->cg_buf[(j << 1) + 0] = VRAM[(addr + 0) & 0x3FFFF];
-   self->cg_buf[(j << 1) + 1] = VRAM[(addr + 1) & 0x3FFFF];
+   self->tile_vrb = &VRAM[addr0];
+   return;
   }
  }
- else
+
+ for(j = 0; j < units; j++)
  {
-  if(units == 1)
-   return;
+  const unsigned off = offs[(kbase + j) & kmask];
+  const uint32_t x = ((ix &~ 0x7) + ((j + off) * ppu)) & xmask;
+  const uint32_t addr = self->BMOffset + (((x + line) * bpp) >> 4);
 
-  for(unsigned j = 0; j < units; j++)
-  {
-   const unsigned u = (j + self->cg_offs[bank][(kbase + j) & kmask]) & (units - 1);
-
-   self->cg_buf[(j << 1) + 0] = row[(u << 1) + 0];
-   self->cg_buf[(j << 1) + 1] = row[(u << 1) + 1];
-  }
+  self->cg_buf[(j << 1) + 0] = VRAM[(addr + 0) & 0x3FFFF];
+  self->cg_buf[(j << 1) + 1] = VRAM[(addr + 1) & 0x3FFFF];
  }
 
  self->tile_vrb = self->cg_buf;
 }
 
 /* The slot offsets' part of the shared bodies below, by IS_ROT: nothing for a rotation layer. */
-#define TILEFETCHER_SLOT_SETUP_0 TileFetcher_NonRot_SlotSetup(self, n);
+#define TILEFETCHER_SLOT_SETUP_0 TileFetcher_NonRot_SlotSetup(self, n, bmen);
 #define TILEFETCHER_SLOT_SETUP_1
-#define TILEFETCHER_SLOT_FIX_0(TA_BPP) if(MDFN_UNLIKELY(self->cg_fix)) TileFetcher_NonRot_Fix(self, (TA_BPP), bmen, ix, iy);
+#define TILEFETCHER_SLOT_FIX_0(TA_BPP) if(MDFN_UNLIKELY(self->cg_fix)) TileFetcher_NonRot_Fix(self, (TA_BPP), ix, iy);
 #define TILEFETCHER_SLOT_FIX_1(TA_BPP)
 
 /* Field-redirect block: bare field-name tokens (`pcco`, `BMOffset`,
@@ -899,6 +929,7 @@ static void RecalcColorCache(void)
 static INLINE void RegsWrite(uint32_t A, uint16_t V)
 {
  A &= 0x1FE;
+ VDP2REND_SlotGen++;
 
  switch(A)
  {
@@ -1358,6 +1389,7 @@ static INLINE void MemW_u16(uint32_t A, const uint16_t DB) MEMW_BODY(0xFFFF)
 
 static void Reset(bool powering_up)
 {
+ VDP2REND_SlotGen++;
  if(powering_up)
  {
   memset(VRAM, 0, sizeof(VRAM));

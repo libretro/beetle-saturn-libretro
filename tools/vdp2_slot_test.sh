@@ -14,8 +14,12 @@
 #  - at 640 wide: VRAM-B read in T2 T3 (Capcom Generation 5's gallery),
 #    VRAM-A read in T2 T3, VRAM-B read in T1 T2, and both read in T2 T3,
 #    where neither fetches ahead.
+#  - at 640 wide with VRAM-B split and VRAM-A not read: B0 read in T2 T3
+#    and B1 in T0 T1, halves of one chip, so B0 reads in place (3D
+#    Baseball's nameplates), against B0 and B1 both read in T0 T1.
 #  - at 352 wide, where the cycle runs T4 to T7 and then T0 to T3: VRAM-B
-#    read in T4 T5, so that VRAM-A fetches ahead, and VRAM-B read in T2 T3.
+#    read in T4 T5 and in T2 T3, both reading in place, as the low-res
+#    modes do not fetch ahead.
 #
 # The control with VRAM-B's lines written 8 bytes on must show another
 # picture, so the comparison sees the shift.  FRAMES frames a case
@@ -57,7 +61,7 @@ same() # CASE, its control, what it is
    fi
 }
 
-for c in 0 1 2 3 4 5 6 7 8; do
+for c in 0 1 2 3 4 5 6 7 8 9 10; do
    run $c
 done
 
@@ -65,8 +69,9 @@ same 1 0 "640, VRAM-B in T2 T3 fetches 8 pixels ahead"
 same 2 0 "640, VRAM-A in T2 T3 fetches 8 pixels ahead"
 same 3 0 "640, VRAM-B in T1 T2 fetches 4 pixels ahead"
 same 4 0 "640, both in T2 T3 fetch in place"
-same 7 6 "352, VRAM-B in T4 T5, VRAM-A fetches 8 pixels ahead"
-same 8 6 "352, VRAM-B in T2 T3 fetches 8 pixels ahead"
+same 7 6 "352, VRAM-B in T4 T5, both read in place"
+same 8 6 "352, VRAM-B in T2 T3, both read in place"
+same 10 9 "640, B0 in T2 T3 and B1 in T0 T1, one chip, read in place"
 if cmp -s "$WORK/5.pic" "$WORK/0.pic"; then
    echo "FAIL case 5 == 0: lines written 8 bytes on show the same picture"; fail=1
 else

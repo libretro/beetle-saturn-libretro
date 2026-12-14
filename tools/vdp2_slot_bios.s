@@ -66,6 +66,13 @@ regs_done:
 	mov.w	r0,@(0x18,r13)	! CYCB0L: VRAM-B, T0 to T3
 	mov.w	@(8,r14),r0
 	mov.w	r0,@(0x1A,r13)	! CYCB0U: VRAM-B, T4 to T7
+	mov.w	@(14,r14),r0
+	tst	r0,r0
+	bt	no_split	! 0: VRAM-B not split
+	mov.w	r0,@(0x1C,r13)	! CYCB1L: VRAM-B1, T0 to T3
+	mov.w	w_0200,r0
+	mov.w	r0,@(0x0E,r13)	! RAMCTL: VRAM-B split in B0 and B1
+no_split:
 	! ---- colour RAM: 256 colours, no two the same ----
 	mov.l	l_cram,r1
 	mov	#0,r0
@@ -139,6 +146,7 @@ l_done:		.long	0x26000100
 l_mark:		.long	0x56445032
 w_0101:		.word	0x0101
 w_7fff:		.word	0x7FFF
+w_0200:		.word	0x0200
 
 	.align	2
 regs_table:
@@ -155,8 +163,9 @@ regs_table:
 	.word	0xFFFF
 
 ! TVMD, then NBG0's bitmap reads (4) in VRAM-A's T0 to T3 and T4 to T7 and
-! in VRAM-B's, then the bytes further on VRAM-A's and VRAM-B's lines are
-! written.  A width of 640 has T0 to T3 alone.
+! in VRAM-B's (VRAM-B0's when split), then the bytes further on VRAM-A's and
+! VRAM-B's lines are written, then VRAM-B1's T0 to T3 with VRAM-B split, or
+! 0 for no split.  A width of 640 has T0 to T3 alone.
 	.align	2
 cases:
 	.word	0x8002, 0x44FF, 0xFFFF, 0x44FF, 0xFFFF, 0, 0, 0	! 0: 640, both T0 T1: the control
@@ -166,5 +175,7 @@ cases:
 	.word	0x8002, 0xFF44, 0xFFFF, 0xFF44, 0xFFFF, 0, 0, 0	! 4: both T2 T3 fetch in place
 	.word	0x8002, 0x44FF, 0xFFFF, 0x44FF, 0xFFFF, 0, 8, 0	! 5: the control, VRAM-B's lines 8 on
 	.word	0x8001, 0x44FF, 0xFFFF, 0x44FF, 0xFFFF, 0, 0, 0	! 6: 352, both T0 T1: the control
-	.word	0x8001, 0x44FF, 0xFFFF, 0xFFFF, 0x44FF, 8, 0, 0	! 7: B T4 T5, A fetches 8 pixels ahead
-	.word	0x8001, 0x44FF, 0xFFFF, 0xFF44, 0xFFFF, 0, 8, 0	! 8: B T2 T3 fetches 8 pixels ahead
+	.word	0x8001, 0x44FF, 0xFFFF, 0xFFFF, 0x44FF, 0, 0, 0	! 7: B T4 T5, both read in place
+	.word	0x8001, 0x44FF, 0xFFFF, 0xFF44, 0xFFFF, 0, 0, 0	! 8: B T2 T3, both read in place
+	.word	0x8002, 0xFFFF, 0xFFFF, 0x44FF, 0xFFFF, 0, 0, 0x44FF	! 9: 640, A none, B0 and B1 T0 T1: the control
+	.word	0x8002, 0xFFFF, 0xFFFF, 0xFF44, 0xFFFF, 0, 0, 0x44FF	! 10: B0 T2 T3, B1 T0 T1, one chip: in place
