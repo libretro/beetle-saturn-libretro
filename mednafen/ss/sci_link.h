@@ -67,7 +67,7 @@ typedef struct ss_sci_driver
    int32_t (*poll)(int32_t ts);
 } ss_sci_driver;
 
-/* Installed by the frontend glue; NULL detaches. */
+/* Installed by the libretro glue; NULL detaches. */
 void SS_SCI_SetDriver(const ss_sci_driver *drv);
 
 /* Off: the port is stock Mednafen's -- registers read zero, writes vanish. */
@@ -103,6 +103,14 @@ uint64_t SS_LinkFrameBase(void);
  * A rendezvous horizon no longer than this adds no delay: see
  * SH7095_SCI_Announce. */
 uint32_t SS_SCI_FastestFrameMaster(unsigned cpu_mask);
+
+/* The driver's own state, in the savestate's LINK section: a fixed-size blob
+ * the driver packs and unpacks. Load returns false for a blob it did not
+ * write (an all-zero one from a state without the section), and then changes
+ * nothing. Implemented by the libretro side (link_sci.c). */
+#define SS_LINK_STATE_BYTES 96
+void SS_LinkDriverStateSave(uint8_t *blob);
+bool SS_LinkDriverStateLoad(const uint8_t *blob);
 
 #ifdef __cplusplus
 }

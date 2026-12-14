@@ -56,6 +56,8 @@
 #include "mednafen/ss/sh7095_jit.h"
 #include "input.h"
 #include "disc.h"
+#include "link_sci.h"
+#include "mednafen/ss/sci_link.h"
 
 #define MEDNAFEN_CORE_NAME                   "Beetle Saturn"
 #define MEDNAFEN_CORE_VERSION                "v1.32.1"
@@ -329,9 +331,15 @@ void retro_init(void)
    check_system_specs();
 }
 
+/* beetle_saturn_link_cable, and whether the frontend gave the connector a
+ * link bus: the SH-2 serial ports exist only with both. */
+static bool link_cable_enabled = true;
+static bool link_cable_attached;
+
 void retro_reset(void)
 {
    SS_Reset(true);
+   link_sci_reset();
 }
 
 bool retro_load_game_special(unsigned type, const struct retro_game_info *info, size_t num)
@@ -458,6 +466,12 @@ static void check_variables(bool startup)
             use_mednafen_save_method = true;
       }
    }
+
+   var.key = "beetle_saturn_link_cable";
+   var.value = NULL;
+   link_cable_enabled = !(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var)
+         && var.value && !strcmp(var.value, "disabled"));
+   SS_SCI_SetEnabled(link_cable_enabled && link_cable_attached);
 
    var.key = "beetle_saturn_region";
    var.value = NULL;
@@ -1210,6 +1224,10 @@ bool retro_load_game(const struct retro_game_info *info)
    if (MDFNI_LoadGame(retro_cd_path) == false)
       return false;
 
+   /* The Communication Connector, on a frontend that hosts a link bus. */
+   link_cable_attached = link_sci_attach(environ_cb);
+   SS_SCI_SetEnabled(link_cable_enabled && link_cable_attached);
+
    // MDFN_LoadGameCheats() was called here previously, but MDFNI_LoadGame
    // already invokes it at the end of its success path. The duplicate
    // call was redundant (and potentially harmful if it ever becomes
@@ -1272,6 +1290,10 @@ void retro_unload_game(void)
          (unsigned long long)SH2JIT_NativeCount, (unsigned long long)SH2JIT_ChainCount, (unsigned long long)SH2JIT_FallbackCount,
          100.0 * SH2JIT_NativeCount / (double)(SH2JIT_NativeCount + SH2JIT_FallbackCount + 1),
          SH2JIT_NativeCount / (double)(SH2JIT_ChainCount + 1));
+   link_sci_detach();
+   link_cable_attached = false;
+   SS_SCI_SetEnabled(false);
+
    if(!MDFNGameInfo)
       return;
 
@@ -1458,7 +1480,9 @@ void retro_run(void)
 
    EmulateSpecStruct *espec = (EmulateSpecStruct*)&spec;
 
+   link_sci_frame_begin();
    Emulate(espec);
+   link_sci_frame_end();
 
    /* Before the deinterlacer clears it: next frame's lend decision. */
    last_frame_interlaced = spec.InterlaceOn;
@@ -1900,7 +1924,10 @@ bool retro_unserialize(const void *data, size_t size)
    st.malloced       = 0;
    st.initial_malloc = 0;
 
-   return MDFNSS_LoadSM(&st, MEDNAFEN_CORE_VERSION_NUMERIC);
+   if (!MDFNSS_LoadSM(&st, MEDNAFEN_CORE_VERSION_NUMERIC))
+      return false;
+   link_sci_loaded();
+   return true;
 }
 
 void *retro_get_memory_data(unsigned type)

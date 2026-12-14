@@ -837,6 +837,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "disabled"
    },
    {
+      "beetle_saturn_link_cable",
+      "Link Cable",
+      NULL,
+      "Emulate the SH-2 serial ports behind the Communication Connector, so that two consoles a frontend runs together on a link bus are joined by a Link Cable. Has no effect without such a frontend.",
+      NULL,
+      NULL,
+      {
+         { "enabled",  NULL },
+         { "disabled", NULL },
+         { NULL, NULL },
+      },
+      "enabled"
+   },
+   {
       "beetle_saturn_save_method",
       "Save Method",
       NULL,

@@ -3102,6 +3102,31 @@ int LibRetro_StateAction(StateMem* sm, const unsigned load)
    SOUND_StateAction(sm, load, false);
    CART_StateAction(sm, load, false);
 
+   /* The link cable: its clock and the driver's horizon, grant and holds.
+    * Optional: older states have no LINK, and load as a console that has
+    * never been cabled. */
+   {
+      uint8_t  link_blob[SS_LINK_STATE_BYTES];
+      uint64_t link_base = link_frame_base;
+      SFORMAT  LinkRegs[3];
+      {
+         SFORMAT l0 = SFVARN(link_base, "base");                          LinkRegs[0] = l0;
+      }
+      {
+         SFORMAT l1 = SFPTR8N(link_blob, SS_LINK_STATE_BYTES, "driver");  LinkRegs[1] = l1;
+      }
+      {
+         SFORMAT le = SFEND;                                              LinkRegs[2] = le;
+      }
+
+      memset(link_blob, 0, sizeof(link_blob));
+      if(!load)
+         SS_LinkDriverStateSave(link_blob);
+      if(MDFNSS_StateAction(sm, load, false, LinkRegs, "LINK", true) && load
+            && SS_LinkDriverStateLoad(link_blob))
+         link_frame_base = link_base;
+   }
+
    if(load)
       memcpy(BackupRAM_StateHelper, BackupRAM, sizeof(BackupRAM));
 
