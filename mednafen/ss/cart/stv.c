@@ -319,6 +319,47 @@ bool CART_STV_ReadROMFromDir(void *dir, const char *fname, uint8_t *dst, uint32_
    return true;
 }
 
+/* Fills the cart ROM with 0xFF, except where a 16-bit ROM file or its
+ * mirror is about to be written whole: those bytes are written once. */
+static void stv_fill_unloaded(const struct STVGameInfo *sgi)
+{
+   uint32_t stv_fill_start[16];
+   uint32_t stv_fill_end[16];
+   unsigned n = 0, i, j;
+   uint32_t pos = 0;
+
+   for(i = 0; i < sizeof(sgi->rom_layout) / sizeof(sgi->rom_layout[0]) && sgi->rom_layout[i].size; i++)
+   {
+      const struct STVROMLayout *rle = &sgi->rom_layout[i];
+      uint32_t end;
+
+      if(rle->map == STV_MAP_BYTE || rle->offset >= 0x3000000)
+         continue;
+      end = rle->offset + rle->size;
+      if(end > 0x3000000)
+         end = 0x3000000;
+      /* Insert in offset order. */
+      for(j = n; j > 0 && stv_fill_start[j - 1] > rle->offset; j--)
+      {
+         stv_fill_start[j] = stv_fill_start[j - 1];
+         stv_fill_end[j]   = stv_fill_end[j - 1];
+      }
+      stv_fill_start[j] = rle->offset;
+      stv_fill_end[j]   = end;
+      n++;
+   }
+
+   for(i = 0; i < n; i++)
+   {
+      if(stv_fill_start[i] > pos)
+         memset((uint8_t*)ROM + pos, 0xFF, stv_fill_start[i] - pos);
+      if(stv_fill_end[i] > pos)
+         pos = stv_fill_end[i];
+   }
+   if(pos < 0x3000000)
+      memset((uint8_t*)ROM + pos, 0xFF, 0x3000000 - pos);
+}
+
 bool CART_STV_Init(struct CartInfo *c, const struct STVROMSource *rom_src, const char *main_fname, const struct STVGameInfo *sgi)
 {
    size_t i;
@@ -329,11 +370,11 @@ bool CART_STV_Init(struct CartInfo *c, const struct STVROMSource *rom_src, const
 
    ECChip = sgi->ec_chip;
 
-   ROM = (uint16_t*)calloc(0x3000000 / sizeof(uint16_t), sizeof(uint16_t));
+   ROM = (uint16_t*)malloc(0x3000000);
    if (!ROM)
    {
       /* Pre-conversion C++ used `new uint16_t[]` which threw on OOM;
-       * the conversion to calloc dropped the check.  Kill() at the
+       * the conversion to calloc (now malloc) dropped the check.  Kill() at the
        * fail label NULL-checks ROM, so this path is safe.  ECChip is
        * a file-static that's reassigned on every CART_Init attempt
        * (above this in the function), so leaving the now-failed
@@ -344,7 +385,7 @@ bool CART_STV_Init(struct CartInfo *c, const struct STVROMSource *rom_src, const
             0x3000000u);
       goto fail;
    }
-   memset(ROM, 0xFF, 0x3000000);
+   stv_fill_unloaded(sgi);
 
    for(i = 0; i < sizeof(sgi->rom_layout) / sizeof(sgi->rom_layout[0]) && sgi->rom_layout[i].size; i++)
    {

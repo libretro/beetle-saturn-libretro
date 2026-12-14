@@ -2289,11 +2289,10 @@ bool MDFN_COLD InitCommon(const unsigned cpucache_emumode, const unsigned horrib
                   if (ze && (   ze->uncompressed_size == 131072
                              || ze->uncompressed_size == 524288))
                   {
-                     /* memset before extract so high half stays 0xFF
-                      * when the source is 131072 (ST-V chip dump).
-                      * For 524288 the extract fills the whole buffer
-                      * and the memset becomes a no-op tail. */
-                     memset(BIOSROM, 0xFF, 512 * 1024);
+                     /* 0xFF past a 131072-byte ST-V chip dump; the
+                      * extract writes the rest. */
+                     memset((uint8_t*)BIOSROM + ze->uncompressed_size, 0xFF,
+                           512 * 1024 - ze->uncompressed_size);
                      if(zip_extract(&za, ze, (uint8_t*)BIOSROM))
                      {
                         bios_size   = ze->uncompressed_size;

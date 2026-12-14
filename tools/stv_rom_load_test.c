@@ -6,8 +6,8 @@
  * tools/check_lockfree.py zips DIR's files in between, some stored
  * and some deflated.  The layout has a byte-interleaved ROM and its
  * mirror, 16-bit LE and BE ROMs, and a file longer than its slot.
- * Every slot must read back through CART_STV_PeekROM as the file's
- * bytes in the layout's order, both ways. */
+ * The whole cart must read back through CART_STV_PeekROM as the files'
+ * bytes in the layout's order, and 0xFF everywhere else, both ways. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,14 +77,15 @@ static int stv_test_write(const char *dir)
 static int stv_test_check(const struct STVROMSource *src, const char *how)
 {
    struct CartInfo cart;
+   uint8_t        *exp;
    unsigned        slot;
+   uint32_t        A;
 
-   memset(&cart, 0, sizeof(cart));
-   if (!CART_STV_Init(&cart, src, "prg.13", &stv_test_game))
-   {
-      printf("stv_rom_load_test: %s: load failed\n", how);
-      return 3;
-   }
+   /* The whole cart as its ROM should read, byte-addressed big-endian:
+    * 0xFF wherever no slot writes. */
+   if (!(exp = (uint8_t*)malloc(0x3000000)))
+      return 6;
+   memset(exp, 0xFF, 0x3000000);
    for (slot = 0; slot < 5; slot++)
    {
       const struct STVROMLayout *rle = &stv_test_game.rom_layout[slot];
@@ -93,22 +94,36 @@ static int stv_test_check(const struct STVROMSource *src, const char *how)
 
       for (k = 0; k < rle->size; k++)
       {
-         uint32_t A;
          if (rle->map == STV_MAP_BYTE)
             A = rle->offset + (k << 1);
          else if (rle->map == STV_MAP_16LE)
             A = rle->offset + (k ^ 1);
          else
             A = rle->offset + k;
-         if (CART_STV_PeekROM(A) != stv_test_byte(n, k))
-         {
-            printf("stv_rom_load_test: %s: slot %u byte %u wrong\n", how, slot, (unsigned)k);
-            cart.Kill();
-            return 4;
-         }
+         exp[A] = stv_test_byte(n, k);
+      }
+   }
+
+   memset(&cart, 0, sizeof(cart));
+   if (!CART_STV_Init(&cart, src, "prg.13", &stv_test_game))
+   {
+      printf("stv_rom_load_test: %s: load failed\n", how);
+      free(exp);
+      return 3;
+   }
+   for (A = 0; A < 0x3000000; A++)
+   {
+      if (CART_STV_PeekROM(A) != exp[A])
+      {
+         printf("stv_rom_load_test: %s: byte 0x%07X is 0x%02X, not 0x%02X\n",
+               how, (unsigned)A, CART_STV_PeekROM(A), exp[A]);
+         cart.Kill();
+         free(exp);
+         return 4;
       }
    }
    cart.Kill();
+   free(exp);
    return 0;
 }
 
