@@ -79,6 +79,12 @@ const struct zip_entry *zip_find(const zip_archive *za, const char *name);
  * the central directory recorded.  Returns true on success. */
 bool zip_extract(zip_archive *za, const struct zip_entry *e, uint8_t *dst);
 
+/* Extract only the first `len` bytes of `e` (len <= uncompressed_size)
+ * into `dst`, decoding no further.  The entry's CRC-32 covers the whole
+ * entry, so it is not checked here. */
+bool zip_extract_head(zip_archive *za, const struct zip_entry *e,
+      uint8_t *dst, uint32_t len);
+
 #ifdef __cplusplus
 }
 #endif

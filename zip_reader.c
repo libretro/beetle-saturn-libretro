@@ -392,19 +392,20 @@ static bool seek_to_compressed_data(RFILE *fp, uint32_t lho)
    return filestream_seek(fp, (int64_t)lho + 30 + nlen + xlen, SEEK_SET) >= 0;
 }
 
+/* STORED and DEFLATE readers fill dst with the entry's first `len`
+ * bytes, len <= uncompressed_size.  With len == uncompressed_size the
+ * whole entry must decode exactly; with less, decoding stops there. */
 static bool extract_stored(RFILE *fp,
-      const struct zip_entry *e, uint8_t *dst)
+      const struct zip_entry *e, uint8_t *dst, uint32_t len)
 {
    /* STORED: compressed_size == uncompressed_size; just copy. */
    if (e->compressed_size != e->uncompressed_size)
       return false;
-   if (!zip_read_exact(fp, dst, e->uncompressed_size))
-      return false;
-   return true;
+   return zip_read_exact(fp, dst, len);
 }
 
 static bool extract_deflate(RFILE *fp,
-      const struct zip_entry *e, uint8_t *dst)
+      const struct zip_entry *e, uint8_t *dst, uint32_t len)
 {
    uint8_t in_buf[65536];
    uint32_t remaining = e->compressed_size;
@@ -412,9 +413,11 @@ static bool extract_deflate(RFILE *fp,
    int64_t map_len = 0, pos = filestream_tell(fp);
    const uint8_t *map = filestream_get_mapped_ptr(fp, &map_len);
    void *stream = rinflate_new(-15);
+   const bool whole = (len == e->uncompressed_size);
    bool ok = false;
    if (!stream) return false;
-   rinflate_set_out(stream, dst, e->uncompressed_size);
+   rinflate_set_out(stream, dst, len);
+   /* Mapped archive: inflate from the mapping in place. */
    if (map && pos >= 0 && pos <= map_len && remaining <= (uint64_t)(map_len - pos))
    {
       input_left = remaining;
@@ -425,6 +428,11 @@ static bool extract_deflate(RFILE *fp,
    {
       size_t rd = 0, wr = 0;
       int status;
+      if (!whole && total_out == len)
+      {
+         ok = true;
+         break;
+      }
       if (!input_left && remaining)
       {
          uint32_t want = remaining < sizeof(in_buf) ? remaining : sizeof(in_buf);
@@ -439,7 +447,8 @@ static bool extract_deflate(RFILE *fp,
       total_out += wr;
       if (status == RDEFLATE_PROCESS_END)
       {
-         ok = total_out == e->uncompressed_size && !remaining && !input_left;
+         ok = whole ? (total_out == len && !remaining && !input_left)
+                    : (total_out == len);
          break;
       }
       if (status == RDEFLATE_PROCESS_ERROR || (!rd && !wr)) break;
@@ -448,29 +457,33 @@ static bool extract_deflate(RFILE *fp,
    return ok;
 }
 
-bool zip_extract(zip_archive *za, const struct zip_entry *e, uint8_t *dst)
+static bool extract_first(zip_archive *za, const struct zip_entry *e,
+      uint8_t *dst, uint32_t len)
 {
-   if (!za || !za->fp || !e || !dst)
+   if (!za || !za->fp || !e || !dst || len > e->uncompressed_size)
       return false;
 
    if (!seek_to_compressed_data(za->fp, e->local_header_offset))
       return false;
 
    if (e->method == METHOD_STORED)
-   {
-      if (!extract_stored(za->fp, e, dst))
-         return false;
-   }
-   else if (e->method == METHOD_DEFLATE)
-   {
-      if (!extract_deflate(za->fp, e, dst))
-         return false;
-   }
-   else
-   {
-      /* LZMA / BZIP2 / etc.: refuse.  Real ST-V zips never use these. */
+      return extract_stored(za->fp, e, dst, len);
+   if (e->method == METHOD_DEFLATE)
+      return extract_deflate(za->fp, e, dst, len);
+   /* LZMA / BZIP2 / etc.: refuse.  Real ST-V zips never use these. */
+   return false;
+}
+
+bool zip_extract_head(zip_archive *za, const struct zip_entry *e,
+      uint8_t *dst, uint32_t len)
+{
+   return extract_first(za, e, dst, len);
+}
+
+bool zip_extract(zip_archive *za, const struct zip_entry *e, uint8_t *dst)
+{
+   if (!e || !extract_first(za, e, dst, e->uncompressed_size))
       return false;
-   }
 
    /* Verify CRC-32 against what the central directory recorded.  This
     * is the canonical integrity check the ZIP spec defines; a mismatch

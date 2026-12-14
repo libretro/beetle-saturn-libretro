@@ -127,6 +127,24 @@ int main(int argc, char **argv)
                   if (buf[j] != expected) return 9;
                }
             }
+            /* The first len bytes alone match the whole entry's, and
+             * no more than the entry holds can be asked for. */
+            {
+               static const uint32_t lens[] = { 0, 1, 0x80, 70000, 0xFFFFFFFF };
+               uint8_t *head = malloc((size_t)e->uncompressed_size + 1);
+               unsigned k;
+               for (k = 0; k < sizeof(lens) / sizeof(lens[0]); k++)
+               {
+                  uint32_t len = lens[k] == 0xFFFFFFFF && e->uncompressed_size
+                     ? e->uncompressed_size - 1 : lens[k];
+                  if (len > e->uncompressed_size)
+                     continue;
+                  if (!zip_extract_head(&za, e, head, len) || memcmp(head, buf, len))
+                  { printf("ZIP head read failed: %s len=%u\n", e->name, len); return 13; }
+               }
+               if (zip_extract_head(&za, e, head, e->uncompressed_size + 1)) return 14;
+               free(head);
+            }
             /* Wrong CRC, output length, and truncated DEFLATE must fail. */
             {
                struct zip_entry bad = *e;

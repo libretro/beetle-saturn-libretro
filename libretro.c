@@ -814,28 +814,49 @@ static void check_variables(bool startup)
  * and zip_find() per candidate filename. */
 struct stv_zip_lookup_ctx
 {
-    zip_archive* za;
+   zip_archive *za;
+   /* Head CRCs already worked out, by entry: several games ask for
+    * the same generic name (ic22.bin). */
+   const struct zip_entry *head_entry[8];
+   uint32_t                head_crc[8];
+   unsigned                head_count;
 };
 
-static bool stv_zip_has_file(void* ctx, const char* fname, uint32_t head_crc32)
+static bool stv_zip_has_file(void *ctx, const char *fname, uint32_t head_crc32)
 {
-   const struct stv_zip_lookup_ctx* c = (const struct stv_zip_lookup_ctx*)ctx;
-   const struct zip_entry* ze = zip_find(c->za, fname);
-   uint8_t* buf;
-   bool ok;
+   struct stv_zip_lookup_ctx *c  = (struct stv_zip_lookup_ctx*)ctx;
+   const struct zip_entry    *ze = zip_find(c->za, fname);
+   uint8_t                    head[0x80];
+   uint32_t                   len;
+   uint32_t                   crc;
+   unsigned                   i;
 
    if (!ze)
-     return false;
+      return false;
    if (!head_crc32)
-     return true;
+      return true;
 
-   /* Same check as the bare-file DB_LookupSTV: CRC32 of the first 128 bytes */
-   if (!(buf = (uint8_t*)malloc(ze->uncompressed_size ? ze->uncompressed_size : 1)))
-     return false;
-   ok = zip_extract(c->za, ze, buf) 
-     && crc32_zip(0, buf, ze->uncompressed_size < 0x80 ? ze->uncompressed_size : 0x80) == head_crc32;
-   free(buf);
-   return ok;
+   for (i = 0; i < c->head_count; i++)
+   {
+      if (c->head_entry[i] == ze)
+         return c->head_crc[i] == head_crc32;
+   }
+
+   /* Same check as the bare-file DB_LookupSTV: CRC32 of the first 128
+    * bytes, decoded only that far. */
+   len = ze->uncompressed_size < sizeof(head) ? ze->uncompressed_size : (uint32_t)sizeof(head);
+   if (!zip_extract_head(c->za, ze, head, len))
+      return false;
+   crc = crc32_zip(0, head, len);
+
+   if (c->head_count < sizeof(c->head_entry) / sizeof(c->head_entry[0]))
+   {
+      c->head_entry[c->head_count] = ze;
+      c->head_crc[c->head_count]   = crc;
+      c->head_count++;
+   }
+
+   return crc == head_crc32;
 }
 
 /* mkdir-p: create `dir` and any missing parents.  libretro-common's
@@ -947,6 +968,7 @@ static const struct STVGameInfo* prepare_stv_zip_content(
       return NULL;
    }
 
+   memset(&pred_ctx, 0, sizeof(pred_ctx));
    pred_ctx.za = &za;
    sgi         = DB_LookupSTV_ByPredicate(stv_zip_has_file, &pred_ctx);
    if (!sgi)
