@@ -131,7 +131,7 @@ enum
 // MDFN_GetSettingS+filestream_open. CART_STV is different -- it loads a
 // multi-file MAME-style ROM set, so the caller must pass:
 //
-//   rom_dir    : directory containing the ROM image files (no trailing /)
+//   rom_src    : where the ROM image files are read from
 //   main_fname : filename of the file the user actually loaded (it'll match
 //                STVGameInfo->rom_layout[0].fname for the detected game)
 //   sgi        : STVGameInfo returned by DB_LookupSTV()
@@ -139,7 +139,8 @@ enum
 // All three default to nullptr; existing CART_Init(int) call sites continue
 // to compile unchanged. Non-STV cart types ignore the extra arguments.
 struct STVGameInfo;
-bool CART_Init(const int cart_type, const char* rom_dir,
+struct STVROMSource;
+bool CART_Init(const int cart_type, const struct STVROMSource* rom_src,
                const char* main_fname,
                const struct STVGameInfo* sgi) MDFN_COLD;
 static INLINE ss_event_handler CART_GetEventHandler(void) { MDFN_HIDE extern struct CartInfo Cart; return Cart.EventHandler; }

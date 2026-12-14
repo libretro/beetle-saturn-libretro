@@ -225,11 +225,12 @@ extern "C" {
  /* Top-level SS-core entry points called from libretro.c.
   * Defined in ss.c (still C++).  See the longer comment near
   * SS_FlushBackupRAM above for the cross-language ABI rationale.
-  * InitCommon's caller-side default args (rom_dir, main_fname, sgi
+  * InitCommon's caller-side default args (rom_src, main_fname, sgi
   * all default to NULL) are dropped here so the declaration is C-
   * parseable; the few libretro.c callsites that relied on defaults
   * pass NULL explicitly. */
- bool InitCommon(const unsigned cpucache_emumode, const unsigned horrible_hacks, const unsigned cart_type, const unsigned smpc_area, const char* rom_dir, const char* main_fname, const struct STVGameInfo* sgi) MDFN_COLD;
+ struct STVROMSource;
+ bool InitCommon(const unsigned cpucache_emumode, const unsigned horrible_hacks, const unsigned cart_type, const unsigned smpc_area, const struct STVROMSource* rom_src, const char* main_fname, const struct STVGameInfo* sgi) MDFN_COLD;
  void Emulate(struct EmulateSpecStruct* espec_arg);
  void CloseGame(void) MDFN_COLD;
 

@@ -36,6 +36,7 @@
 
 #include "mednafen/ss/ss.h"
 #include "mednafen/ss/cart.h"
+#include "mednafen/ss/cart/stv.h"
 #include "mednafen/ss/cart/backup.h"
 #include "mednafen/ss/db.h"
 #include "mednafen/ss/smpc.h"
@@ -796,19 +797,10 @@ static void check_variables(bool startup)
  *   3. Use DB_LookupSTV_ByPredicate to find which ST-V game these
  *      ROMs belong to -- the predicate consults zip_find() per
  *      candidate rom_layout filename.
- *   4. Extract the matched game's rom_layout files to a per-archive
- *      cache directory under retro_save_directory.
- *   5. Re-enter the bare-file ST-V load path with that cache dir as
- *      rom_dir, so cart/stv.c's existing JoinPath / filestream_open
- *      loop sees the extracted files as if the user had unpacked
- *      them by hand.
- *
- * Caching: extracted files persist in retro_save_directory/stv_extract/
- * <archive-basename>/ across launches.  A cache hit is detected by
- * checking the on-disk file size against the zip's central directory
- * uncompressed size; mismatch -> re-extract.  CRC validation is left
- * to zip_extract on the extract path (we don't checksum the cache
- * file every launch -- file-size match is the cheap discriminator). */
+ *   4. Hand cart/stv.c an STVROMSource that reads each rom_layout
+ *      file straight out of the open archive, decompressed into the
+ *      cart's ROM where its layout allows: no copy on disk, and each
+ *      whole entry checked against its CRC-32. */
 
 /* Predicate context for DB_LookupSTV_ByPredicate -- pass a zip_archive
  * and zip_find() per candidate filename. */
@@ -859,240 +851,66 @@ static bool stv_zip_has_file(void *ctx, const char *fname, uint32_t head_crc32)
    return crc == head_crc32;
 }
 
-/* mkdir-p: create `dir` and any missing parents.  libretro-common's
- * file_path.h declares path_mkdir() with recursive-parent semantics
- * but its file_path.c never defines the function -- both the in-tree
- * subset and current upstream master are missing the body.  Roll our
- * own on top of retro_vfs_mkdir_impl (which does a single mkdir):
- * try the leaf first; on parent-missing failure, peel the last path
- * component off and recurse on the parent before retrying the leaf.
- *
- * retro_vfs_mkdir_impl return codes:
- *   0   created
- *  -1   error (could be parent-missing, permissions, etc.)
- *  -2   already exists (path_mkdir_error macro family)
- *
- * "Already exists" is success for our purposes -- the leaf or one of
- * the parents being there is fine.  Failure to distinguish "parent
- * missing" from "permissions" / "disk full" / etc. is acceptable
- * since we recurse on -1 anyway; if the parent is also unmakeable
- * we eventually return false. */
-static bool make_dir_recursive(const char *path)
+/* STVROMSource reader over an open ST-V zip.  An entry the same size as
+ * its slot decompresses straight into place and is checked against its
+ * CRC-32; a longer one gives its first `size` bytes, as a file would.
+ * Not static: tools/stv_rom_load_test.c loads through it. */
+bool stv_zip_read_rom(void *ctx, const char *fname, uint8_t *dst, uint32_t size);
+bool stv_zip_read_rom(void *ctx, const char *fname, uint8_t *dst, uint32_t size)
 {
-   int ret;
-   char parent[4096];
-   char *last_sep;
-   char *last_bsep;
-   size_t plen;
+   zip_archive            *za = (zip_archive*)ctx;
+   const struct zip_entry *ze = zip_find(za, fname);
 
-   if (!path || !*path)
-      return false;
-
-   ret = retro_vfs_mkdir_impl(path);
-   if (ret == 0 || ret == -2)
-      return true;
-
-   /* Peel last component to recurse on parent.  Handle both forward
-    * and back slashes since the path may be a mix on Windows. */
-   plen = strlen(path);
-   if (plen >= sizeof(parent))
-      return false;
-   memcpy(parent, path, plen + 1);
-
-   last_sep  = strrchr(parent, '/');
-   last_bsep = strrchr(parent, '\\');
-   if (last_bsep && (!last_sep || last_bsep > last_sep))
-      last_sep = last_bsep;
-   if (!last_sep || last_sep == parent)
-      return false;  /* no parent to peel, or already at root */
-
-   *last_sep = '\0';
-
-   if (!make_dir_recursive(parent))
-      return false;
-
-   /* Parent created (or pre-existed); retry the leaf. */
-   ret = retro_vfs_mkdir_impl(path);
-   return (ret == 0 || ret == -2);
-}
-
-/* Strip ".zip" (case-insensitive) from `basename` in place.  Used to
- * derive the per-archive cache subdir name. */
-static void strip_zip_ext(char *basename)
-{
-   size_t len = strlen(basename);
-   if (len >= 4)
+   if (!ze)
    {
-      char *suffix = basename + len - 4;
-      if (   (suffix[0] == '.')
-          && (suffix[1] == 'z' || suffix[1] == 'Z')
-          && (suffix[2] == 'i' || suffix[2] == 'I')
-          && (suffix[3] == 'p' || suffix[3] == 'P'))
-         *suffix = '\0';
-   }
-}
-
-/* Check whether `path` exists with size exactly `expected`.  Used by
- * the cache-hit detector to skip extraction when the file is already
- * unpacked. */
-static bool file_size_matches(const char *path, uint32_t expected)
-{
-   RFILE  *fp = filestream_open(path,
-         RETRO_VFS_FILE_ACCESS_READ,
-         RETRO_VFS_FILE_ACCESS_HINT_NONE);
-   int64_t sz;
-   if (!fp)
+      log_cb(RETRO_LOG_ERROR,
+            "ST-V zip: archive missing required ROM \"%s\".\n", fname);
       return false;
-   sz = filestream_get_size(fp);
-   filestream_close(fp);
-   return sz == (int64_t)expected;
+   }
+   if (ze->uncompressed_size < size)
+   {
+      log_cb(RETRO_LOG_ERROR,
+            "ST-V zip: ROM \"%s\" shorter than expected (%u of %u bytes).\n",
+            fname, ze->uncompressed_size, size);
+      return false;
+   }
+   if (ze->uncompressed_size == size ? !zip_extract(za, ze, dst)
+                                     : !zip_extract_head(za, ze, dst, size))
+   {
+      log_cb(RETRO_LOG_ERROR,
+            "ST-V zip: extract failed for \"%s\" (CRC mismatch?).\n", fname);
+      return false;
+   }
+   return true;
 }
 
-/* Open `zip_path`, identify the ST-V game inside via the predicate
- * lookup, and extract its rom_layout files to a per-archive cache dir
- * under retro_save_directory.  On success: writes the cache dir into
- * `out_dir` and returns the matched STVGameInfo.  On failure: returns
- * NULL and leaves out_dir undefined. */
-static const struct STVGameInfo* prepare_stv_zip_content(
-      const char *zip_path, char *out_dir, size_t out_dir_size)
+/* Opens `zip_path` into `za` and identifies its ST-V game.  On success
+ * the archive stays open for stv_zip_read_rom; the caller closes it. */
+static const struct STVGameInfo* identify_stv_zip_content(
+      zip_archive *za, const char *zip_path)
 {
-   zip_archive                  za;
    struct stv_zip_lookup_ctx    pred_ctx;
    const struct STVGameInfo    *sgi;
-   char                         arch_base[256];
-   size_t                       i;
 
-   if (!zip_open(&za, zip_path))
+   if (!zip_open(za, zip_path))
    {
       log_cb(RETRO_LOG_ERROR, "ST-V zip: failed to open archive \"%s\".\n", zip_path);
       return NULL;
    }
 
    memset(&pred_ctx, 0, sizeof(pred_ctx));
-   pred_ctx.za = &za;
+   pred_ctx.za = za;
    sgi         = DB_LookupSTV_ByPredicate(stv_zip_has_file, &pred_ctx);
    if (!sgi)
    {
       log_cb(RETRO_LOG_ERROR,
             "ST-V zip: no ST-V game in DB matches the contents of \"%s\".\n",
             zip_path);
-      zip_close(&za);
+      zip_close(za);
       return NULL;
    }
 
    log_cb(RETRO_LOG_INFO, "ST-V zip: identified as \"%s\".\n", sgi->name);
-
-   /* Build the cache subdir path: <save>/stv_extract/<archive_base>/  */
-   {
-      const char *base = path_basename(zip_path);
-      if (!base)
-         base = zip_path;
-      strncpy(arch_base, base, sizeof(arch_base) - 1);
-      arch_base[sizeof(arch_base) - 1] = '\0';
-      strip_zip_ext(arch_base);
-   }
-   /* Two strlcpy-based joins instead of one snprintf: GCC 13's
-    * -Wformat-truncation flags the format form (retro_save_directory
-    * alone can fill the destination).  fill_pathname_join documents
-    * in-place use (out_path == dir) for the second call. */
-   fill_pathname_join(out_dir, retro_save_directory, "stv_extract", out_dir_size);
-   fill_pathname_join(out_dir, out_dir, arch_base, out_dir_size);
-
-   /* mkdir -p semantics: create the leaf plus any missing parents.
-    * libretro-common's path_mkdir declaration has no matching body
-    * in this fork's subset; make_dir_recursive wraps retro_vfs_mkdir_impl
-    * with a peel-and-recurse parent walk. */
-   if (!make_dir_recursive(out_dir))
-   {
-      log_cb(RETRO_LOG_ERROR,
-            "ST-V zip: cannot create cache dir \"%s\".\n", out_dir);
-      zip_close(&za);
-      return NULL;
-   }
-
-   /* Extract every rom_layout file for this game (skipping mirrored
-    * slots that point to the same source file, which cart/stv.c's
-    * loader detects via the prev_match test). */
-   for (i = 0;
-        i < sizeof(sgi->rom_layout) / sizeof(sgi->rom_layout[0])
-              && sgi->rom_layout[i].size;
-        i++)
-   {
-      const struct STVROMLayout *rle = &sgi->rom_layout[i];
-      const struct zip_entry    *ze;
-      char                       out_path[4096];
-      RFILE                     *out_fp;
-      uint8_t                   *buf;
-
-      /* Mirror-slot dedup: same fname as the previous slot means the
-       * loader will copy from the in-memory previous mapping without
-       * re-opening the file, so we don't need to write it twice. */
-      if (i > 0 && !strcmp(rle->fname, sgi->rom_layout[i - 1].fname))
-         continue;
-
-      ze = zip_find(&za, rle->fname);
-      if (!ze)
-      {
-         log_cb(RETRO_LOG_ERROR,
-               "ST-V zip: archive missing required ROM \"%s\".\n",
-               rle->fname);
-         zip_close(&za);
-         return NULL;
-      }
-
-      fill_pathname_join(out_path, out_dir, rle->fname, sizeof(out_path));
-
-      /* Cache hit: skip if the on-disk file already has the right
-       * uncompressed size.  We trust the size as a fingerprint --
-       * a torn write or partial copy would mismatch; a deliberate
-       * corruption is the user's problem. */
-      if (file_size_matches(out_path, ze->uncompressed_size))
-         continue;
-
-      buf = (uint8_t*)malloc(ze->uncompressed_size);
-      if (!buf)
-      {
-         log_cb(RETRO_LOG_ERROR,
-               "ST-V zip: out of memory extracting \"%s\".\n", rle->fname);
-         zip_close(&za);
-         return NULL;
-      }
-      if (!zip_extract(&za, ze, buf))
-      {
-         log_cb(RETRO_LOG_ERROR,
-               "ST-V zip: extract failed for \"%s\" (CRC mismatch?).\n",
-               rle->fname);
-         free(buf);
-         zip_close(&za);
-         return NULL;
-      }
-
-      out_fp = filestream_open(out_path,
-            RETRO_VFS_FILE_ACCESS_WRITE,
-            RETRO_VFS_FILE_ACCESS_HINT_NONE);
-      if (!out_fp)
-      {
-         log_cb(RETRO_LOG_ERROR,
-               "ST-V zip: cannot write to cache file \"%s\".\n", out_path);
-         free(buf);
-         zip_close(&za);
-         return NULL;
-      }
-      if (filestream_write(out_fp, buf, ze->uncompressed_size)
-            != (int64_t)ze->uncompressed_size)
-      {
-         log_cb(RETRO_LOG_ERROR,
-               "ST-V zip: short write to cache file \"%s\".\n", out_path);
-         filestream_close(out_fp);
-         free(buf);
-         zip_close(&za);
-         return NULL;
-      }
-      filestream_close(out_fp);
-      free(buf);
-   }
-
-   zip_close(&za);
    return sgi;
 }
 
@@ -1199,29 +1017,30 @@ static bool MDFNI_LoadGame(const char *name)
    // CRC32 disambiguation internally -- much simpler than maintaining
    // a separate filename-list check here.
    //
-   // .zip content takes a different sub-path: prepare_stv_zip_content
+   // .zip content takes a different sub-path: identify_stv_zip_content
    // identifies the game via DB_LookupSTV_ByPredicate (zip_find as the
-   // resolver) and extracts the rom_layout files to a cache dir under
-   // retro_save_directory.  After successful extraction we synthesise
-   // a (rom_dir, base_filename) pair pointing into that cache dir and
-   // hand it to InitCommon exactly as the bare-file path does.
+   // resolver), and InitCommon then reads the rom_layout files straight
+   // out of the open archive through an STVROMSource.
    //
    if (name && name[0])
    {
-      /* zip path: detect ".zip" suffix, extract, and InitCommon
-       * with the cache dir.  No fall-through to the cdstream-based
+      /* zip path: detect ".zip" suffix and InitCommon reading the
+       * ROMs from the archive.  No fall-through to the cdstream-based
        * bare-file detection -- if the archive opens but isn't ST-V,
        * we want a clear "no game matched" error rather than a
        * second pass that tries to interpret the zip-as-binary. */
       size_t nlen = strlen(name);
       if (nlen >= 4 && !strcasecmp(name + nlen - 4, ".zip"))
       {
-         char                       cache_dir[4096];
+         zip_archive                stv_za;
          const struct STVGameInfo  *sgi =
-            prepare_stv_zip_content(name, cache_dir, sizeof(cache_dir));
+            identify_stv_zip_content(&stv_za, name);
 
          if (sgi)
          {
+            struct STVROMSource stv_src;
+            bool                stv_ok;
+
             log_cb(RETRO_LOG_INFO, "ST-V game: %s\n", sgi->name);
 
             region            = sgi->area;
@@ -1229,12 +1048,16 @@ static bool MDFNI_LoadGame(const char *name)
             cpucache_emumode  = CPUCACHE_EMUMODE_FULL;
             horrible_hacks    = 0;
 
-            /* base_filename for the InitCommon contract -- the loader
-             * uses it for log/error context only (cart/stv.c walks
-             * rom_layout independently); pass rom_layout[0].fname
-             * as the natural "lead" file the cache dir contains. */
-            if (InitCommon(apply_cpucache_override(cpucache_emumode), horrible_hacks, cart_type,
-                           region, cache_dir, sgi->rom_layout[0].fname, sgi))
+            stv_src.read_rom  = stv_zip_read_rom;
+            stv_src.ctx       = &stv_za;
+
+            /* main_fname is for log/error context only (cart/stv.c
+             * walks rom_layout independently); pass rom_layout[0].fname
+             * as the natural "lead" file. */
+            stv_ok = InitCommon(apply_cpucache_override(cpucache_emumode), horrible_hacks, cart_type,
+                                region, &stv_src, sgi->rom_layout[0].fname, sgi);
+            zip_close(&stv_za);
+            if (stv_ok)
             {
                MDFN_LoadGameCheats();
                return true;
@@ -1243,7 +1066,7 @@ static bool MDFNI_LoadGame(const char *name)
             return false;
          }
          /* zip opened but no ST-V game matched, OR open failed: fall
-          * through to BIOS drop.  prepare_stv_zip_content has already
+          * through to BIOS drop.  identify_stv_zip_content has already
           * logged the specific reason. */
       }
       else
@@ -1287,8 +1110,13 @@ static bool MDFNI_LoadGame(const char *name)
                cpucache_emumode  = CPUCACHE_EMUMODE_FULL;
                horrible_hacks    = 0; // HORRIBLEHACK_VDP1RWDRAWSLOWDOWN if exposed
 
+               struct STVROMSource stv_src;
+
+               stv_src.read_rom = CART_STV_ReadROMFromDir;
+               stv_src.ctx      = dir_buf;
+
                if (InitCommon(apply_cpucache_override(cpucache_emumode), horrible_hacks, cart_type,
-                              region, dir_buf, base, sgi))
+                              region, &stv_src, base, sgi))
                {
                   MDFN_LoadGameCheats();
                   return true;
@@ -1788,7 +1616,7 @@ void retro_get_system_info(struct retro_system_info *info)
    info->valid_extensions = MEDNAFEN_CORE_EXTENSIONS;
    /* block_extract: tell the frontend NOT to auto-extract .zip
     * content -- our libretro.c handles ST-V .zip directly via the
-    * in-tree zip_reader (see prepare_stv_zip_content above).
+    * in-tree zip_reader (see identify_stv_zip_content above).
     *
     * With block_extract = false, RetroArch's content layer sees the
     * .zip, decides "core requires uncompressed content", and tries
@@ -1799,7 +1627,7 @@ void retro_get_system_info(struct retro_system_info *info)
     * before retro_load_game is called.  block_extract = true bypasses
     * that probe entirely: the .zip path arrives at retro_load_game
     * intact, our zip handler identifies the game via STVGI[], and
-    * extracts to the per-archive cache dir under retro_save_directory.
+    * the cart reads its ROMs straight out of the archive.
     *
     * Bare-file content (.cue/.chd/etc. -- non-zip) is unaffected:
     * block_extract only governs archive handling, and non-archives

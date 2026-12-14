@@ -290,11 +290,42 @@ static bool JoinPath(char *out, size_t out_size, const char *dir, const char *fn
    return !(n < 0 || (size_t)n >= out_size);
 }
 
-bool CART_STV_Init(struct CartInfo *c, const char *rom_dir, const char *main_fname, const struct STVGameInfo *sgi)
+bool CART_STV_ReadROMFromDir(void *dir, const char *fname, uint8_t *dst, uint32_t size)
+{
+   char    fpath[4096];
+   RFILE  *fp;
+   int64_t dr;
+
+   if(!JoinPath(fpath, sizeof(fpath), (const char*)dir, fname))
+   {
+      log_cb(RETRO_LOG_ERROR, "ST-V: ROM image path too long (rom_dir + \"%s\")\n", fname);
+      return false;
+   }
+   fp = filestream_open(fpath,
+                        RETRO_VFS_FILE_ACCESS_READ,
+                        RETRO_VFS_FILE_ACCESS_HINT_NONE);
+   if(!fp)
+   {
+      log_cb(RETRO_LOG_ERROR, "ST-V: cannot open ROM image file \"%s\"\n", fpath);
+      return false;
+   }
+   dr = filestream_read(fp, dst, size);
+   filestream_close(fp);
+   if(dr != (int64_t)size)
+   {
+      log_cb(RETRO_LOG_ERROR, "ST-V: ROM image \"%s\" shorter than expected (got %lld of %u bytes)\n", fpath, (long long)dr, size);
+      return false;
+   }
+   return true;
+}
+
+bool CART_STV_Init(struct CartInfo *c, const struct STVROMSource *rom_src, const char *main_fname, const struct STVGameInfo *sgi)
 {
    size_t i;
+   uint8_t *stv_byte_buf = NULL;	/* STV_MAP_BYTE files, read whole, then spread */
+   uint32_t stv_byte_cap = 0;
 
-   assert(rom_dir && main_fname && sgi);
+   assert(rom_src && rom_src->read_rom && main_fname && sgi);
 
    ECChip = sgi->ec_chip;
 
@@ -320,8 +351,6 @@ bool CART_STV_Init(struct CartInfo *c, const char *rom_dir, const char *main_fna
       const struct STVROMLayout *rle      = &sgi->rom_layout[i];
       const struct STVROMLayout *prev_rle = i ? &sgi->rom_layout[i - 1] : NULL;
       const bool prev_match = prev_rle && !strcmp(rle->fname, prev_rle->fname);
-      char fpath[4096];
-      RFILE *fp;
 
       if(prev_match)
       {
@@ -355,58 +384,47 @@ bool CART_STV_Init(struct CartInfo *c, const char *rom_dir, const char *main_fna
          continue;
       }
 
-      if(!JoinPath(fpath, sizeof(fpath), rom_dir, rle->fname))
-      {
-         log_cb(RETRO_LOG_ERROR, "ST-V: ROM image path too long (rom_dir + \"%s\")\n", rle->fname);
-         goto fail;
-      }
-      fp = filestream_open(fpath,
-                           RETRO_VFS_FILE_ACCESS_READ,
-                           RETRO_VFS_FILE_ACCESS_HINT_NONE);
-      if(!fp)
-      {
-         log_cb(RETRO_LOG_ERROR, "ST-V: cannot open ROM image file \"%s\"\n", fpath);
-         goto fail;
-      }
-
       if(rle->map == STV_MAP_BYTE)
       {
          /* Byte-interleaved into 16-bit ROM: one source byte per 16-bit
             ROM slot, big-endian high byte. */
          uint32_t j;
-         for(j = 0; j < rle->size; j++)
+         if(!stv_byte_buf)
          {
-            uint8_t tmp;
-            const uint32_t dst_off = rle->offset + (j << 1);
-            if(filestream_read(fp, &tmp, 1) != 1)
+            size_t k;
+            for(k = i; k < sizeof(sgi->rom_layout) / sizeof(sgi->rom_layout[0]) && sgi->rom_layout[k].size; k++)
+               if(sgi->rom_layout[k].map == STV_MAP_BYTE && sgi->rom_layout[k].size > stv_byte_cap)
+                  stv_byte_cap = sgi->rom_layout[k].size;
+            stv_byte_buf = (uint8_t*)malloc(stv_byte_cap);
+            if(!stv_byte_buf)
             {
-               log_cb(RETRO_LOG_ERROR, "ST-V: ROM image \"%s\" shorter than expected (need %u bytes)\n", fpath, rle->size);
-               filestream_close(fp);
+               log_cb(RETRO_LOG_ERROR, "ST-V: out of memory reading \"%s\"\n", rle->fname);
                goto fail;
             }
+         }
+         if(!rom_src->read_rom(rom_src->ctx, rle->fname, stv_byte_buf, rle->size))
+            goto fail;
+         for(j = 0; j < rle->size; j++)
+         {
+            const uint32_t dst_off = rle->offset + (j << 1);
             /* ne16_wbo_be<uint8_t>(ROM, offs, tmp) folded. */
 #ifdef MSB_FIRST
-            ((uint8_t*)ROM)[dst_off] = tmp;
+            ((uint8_t*)ROM)[dst_off] = stv_byte_buf[j];
 #else
-            ((uint8_t*)ROM)[dst_off ^ 1] = tmp;
+            ((uint8_t*)ROM)[dst_off ^ 1] = stv_byte_buf[j];
 #endif
          }
       }
       else
       {
          uint8_t *dest;
-         int64_t  dr;
 
          assert(!(rle->offset & 1));
          assert(!(rle->size & 1));
+         /* Read in place into the cart's ROM. */
          dest = (uint8_t*)ROM + rle->offset;
-         dr = filestream_read(fp, dest, rle->size);
-         if(dr != (int64_t)rle->size)
-         {
-            log_cb(RETRO_LOG_ERROR, "ST-V: ROM image \"%s\" shorter than expected (got %lld of %u bytes)\n", fpath, (long long)dr, rle->size);
-            filestream_close(fp);
+         if(!rom_src->read_rom(rom_src->ctx, rle->fname, dest, rle->size))
             goto fail;
-         }
 
          /* Re-pack source bytes into native-endian uint16_t slots.
           *
@@ -452,8 +470,10 @@ bool CART_STV_Init(struct CartInfo *c, const char *rom_dir, const char *main_fna
             }
          }
       }
-      filestream_close(fp);
    }
+
+   free(stv_byte_buf);
+   stv_byte_buf = NULL;
 
    if(sgi->romtwiddle == STV_ROMTWIDDLE_SANJEON)
    {
@@ -495,6 +515,7 @@ bool CART_STV_Init(struct CartInfo *c, const char *rom_dir, const char *main_fna
    return true;
 
 fail:
+   free(stv_byte_buf);
    Kill();
    return false;
 }

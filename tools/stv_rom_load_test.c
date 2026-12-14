@@ -1,0 +1,142 @@
+/* ST-V ROM loading, from a directory and straight out of a zip.
+ *
+ *   stv_rom_load_test write DIR      writes the ROM files to DIR
+ *   stv_rom_load_test check DIR ZIP  loads them both ways
+ *
+ * tools/check_lockfree.py zips DIR's files in between, some stored
+ * and some deflated.  The layout has a byte-interleaved ROM and its
+ * mirror, 16-bit LE and BE ROMs, and a file longer than its slot.
+ * Every slot must read back through CART_STV_PeekROM as the file's
+ * bytes in the layout's order, both ways. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <streams/file_stream.h>
+
+#include "../zip_reader.h"
+#include "../mednafen/ss/db.h"
+#include "../mednafen/ss/cart.h"
+#include "../mednafen/ss/cart/stv.h"
+
+bool stv_zip_read_rom(void *ctx, const char *fname, uint8_t *dst, uint32_t size);
+
+static const struct STVGameInfo stv_test_game =
+{
+   "ST-V load test", 0, 0, 0, 0, false,
+   {
+      { 0x0000001, 0x0010000, STV_MAP_BYTE, "prg.13" },
+      { 0x0200001, 0x0010000, STV_MAP_BYTE, "prg.13" },
+      { 0x0400000, 0x0020000, STV_MAP_16LE, "le.2" },
+      { 0x0800000, 0x0020000, STV_MAP_16BE, "be.3" },
+      { 0x0C00000, 0x0010000, STV_MAP_16LE, "long.4" },
+   }
+};
+
+/* The file a slot's name stands for: its length and its bytes. */
+static uint32_t stv_test_file_len(unsigned n)
+{
+   return n == 4 ? 0x18000 : stv_test_game.rom_layout[n].size;
+}
+
+static uint8_t stv_test_byte(unsigned n, uint32_t k)
+{
+   return (uint8_t)((k * 13 + n * 71) ^ (k >> 9) ^ (k >> 3));
+}
+
+static unsigned stv_test_file_of(unsigned slot)
+{
+   return slot == 1 ? 0 : slot;
+}
+
+static int stv_test_write(const char *dir)
+{
+   static const unsigned files[] = { 0, 2, 3, 4 };
+   unsigned f;
+   for (f = 0; f < sizeof(files) / sizeof(files[0]); f++)
+   {
+      const unsigned n   = files[f];
+      const uint32_t len = stv_test_file_len(n);
+      uint8_t       *buf = (uint8_t*)malloc(len);
+      char           path[1024];
+      RFILE         *fp;
+      uint32_t       k;
+
+      for (k = 0; k < len; k++)
+         buf[k] = stv_test_byte(n, k);
+      snprintf(path, sizeof(path), "%s/%s", dir, stv_test_game.rom_layout[n].fname);
+      fp = filestream_open(path, RETRO_VFS_FILE_ACCESS_WRITE, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+      if (!fp || filestream_write(fp, buf, len) != (int64_t)len)
+         return 2;
+      filestream_close(fp);
+      free(buf);
+   }
+   return 0;
+}
+
+static int stv_test_check(const struct STVROMSource *src, const char *how)
+{
+   struct CartInfo cart;
+   unsigned        slot;
+
+   memset(&cart, 0, sizeof(cart));
+   if (!CART_STV_Init(&cart, src, "prg.13", &stv_test_game))
+   {
+      printf("stv_rom_load_test: %s: load failed\n", how);
+      return 3;
+   }
+   for (slot = 0; slot < 5; slot++)
+   {
+      const struct STVROMLayout *rle = &stv_test_game.rom_layout[slot];
+      const unsigned             n   = stv_test_file_of(slot);
+      uint32_t                   k;
+
+      for (k = 0; k < rle->size; k++)
+      {
+         uint32_t A;
+         if (rle->map == STV_MAP_BYTE)
+            A = rle->offset + (k << 1);
+         else if (rle->map == STV_MAP_16LE)
+            A = rle->offset + (k ^ 1);
+         else
+            A = rle->offset + k;
+         if (CART_STV_PeekROM(A) != stv_test_byte(n, k))
+         {
+            printf("stv_rom_load_test: %s: slot %u byte %u wrong\n", how, slot, (unsigned)k);
+            cart.Kill();
+            return 4;
+         }
+      }
+   }
+   cart.Kill();
+   return 0;
+}
+
+int main(int argc, char **argv)
+{
+   struct STVROMSource src;
+   zip_archive         za;
+   int                 r;
+
+   if (argc == 3 && !strcmp(argv[1], "write"))
+      return stv_test_write(argv[2]);
+   if (argc != 4 || strcmp(argv[1], "check"))
+      return 1;
+
+   src.read_rom = CART_STV_ReadROMFromDir;
+   src.ctx      = argv[2];
+   if ((r = stv_test_check(&src, "directory")))
+      return r;
+
+   if (!zip_open(&za, argv[3]))
+      return 5;
+   src.read_rom = stv_zip_read_rom;
+   src.ctx      = &za;
+   r = stv_test_check(&src, "zip");
+   zip_close(&za);
+   if (r)
+      return r;
+
+   printf("stv_rom_load_test: PASS\n");
+   return 0;
+}

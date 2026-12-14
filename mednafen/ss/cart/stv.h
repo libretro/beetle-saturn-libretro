@@ -34,24 +34,26 @@ extern "C" {
 struct CartInfo;
 struct STVGameInfo;
 
+struct STVROMSource;
+
 // libretro-fork adaptation of upstream Mednafen's CART_STV_Init.
 //
-// Upstream takes a GameFile* with an open Stream and a VirtualFS pointer to
-// open sibling ROM image files (Mednafen handles ZIP archives transparently
-// through its VFS).  The libretro fork doesn't expose VirtualFS, so we take
-// a (rom_dir, main_fname) pair and walk the STVGameInfo rom_layout opening
-// each entry by path using libretro's filestream_open.
+// Upstream opens sibling ROM image files through its VirtualFS (ZIP
+// archives included).  Here `rom_src` reads them: from a directory
+// (CART_STV_ReadROMFromDir) or straight out of a .zip (libretro.c), each
+// file read in place into the cart's ROM where its layout allows.
 //
-// `rom_dir`:    directory containing the ROM image files; no trailing slash.
-// `main_fname`: filename of the ROM the user actually loaded (matched against
-//               rom_layout[0].fname during DB lookup; passed here so we can
-//               skip re-opening it when it equals rom_layout[i].fname).
+// `main_fname`: filename of the ROM the user actually loaded, for context.
 // `sgi`:        STVGameInfo entry returned by DB_LookupSTV.
 //
 // Returns true on success, false on I/O error (short read, missing
 // sibling file, etc.); CartInfo's resources are cleaned up on the
 // failure path before returning.
-bool CART_STV_Init(struct CartInfo* c, const char* rom_dir, const char* main_fname, const struct STVGameInfo* sgi) MDFN_COLD;
+bool CART_STV_Init(struct CartInfo* c, const struct STVROMSource* rom_src, const char* main_fname, const struct STVGameInfo* sgi) MDFN_COLD;
+
+// STVROMSource reader for ROM files in a directory: `dir` is the
+// directory's path, a trailing slash allowed.
+bool CART_STV_ReadROMFromDir(void* dir, const char* fname, uint8_t* dst, uint32_t size) MDFN_COLD;
 
 // Peek a byte from STV ROM, byte-addressed.  Used by stvio.c's InitEEPROM
 // to read the game's onboard ROM header for cabinet detection.

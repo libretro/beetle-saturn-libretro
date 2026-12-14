@@ -2071,7 +2071,7 @@ static MDFN_COLD void Cleanup(void)
  disc_cleanup();
 }
 
-bool MDFN_COLD InitCommon(const unsigned cpucache_emumode, const unsigned horrible_hacks, const unsigned cart_type, const unsigned smpc_area, const char* rom_dir, const char* main_fname, const struct STVGameInfo* sgi)
+bool MDFN_COLD InitCommon(const unsigned cpucache_emumode, const unsigned horrible_hacks, const unsigned cart_type, const unsigned smpc_area, const struct STVROMSource* rom_src, const char* main_fname, const struct STVGameInfo* sgi)
 {
    unsigned i;
    /* C99 hoists block-scoped declarations; in C99 they can live inside
@@ -2176,7 +2176,7 @@ bool MDFN_COLD InitCommon(const unsigned cpucache_emumode, const unsigned horrib
    MDFNMP_AddRAM(WORKRAM_BANK_SIZE_BYTES, 0x00200000, (uint8_t *)WorkRAML);
    MDFNMP_AddRAM(WORKRAM_BANK_SIZE_BYTES, 0x06000000, (uint8_t *)WorkRAMH);
 
-   if(!CART_Init(cart_type, rom_dir, main_fname, sgi))
+   if(!CART_Init(cart_type, rom_src, main_fname, sgi))
    {
       Cleanup();
       return false;

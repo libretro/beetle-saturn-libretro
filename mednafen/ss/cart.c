@@ -163,7 +163,7 @@ static void CartInfo_CS2M_SetRW8W16(struct CartInfo *c, uint8_t Ostart, uint8_t 
    }
 }
 
-bool CART_Init(const int cart_type, const char *rom_dir, const char *main_fname, const struct STVGameInfo *sgi)
+bool CART_Init(const int cart_type, const struct STVROMSource *rom_src, const char *main_fname, const struct STVGameInfo *sgi)
 {
    unsigned i;
 
@@ -262,16 +262,16 @@ bool CART_Init(const int cart_type, const char *rom_dir, const char *main_fname,
       break;
 
       case CART_STV:
-         /* ST-V loads a multi-file MAME-style ROM set out of rom_dir.
+         /* ST-V loads a multi-file MAME-style ROM set from rom_src.
             The STVGameInfo entry (sgi) tells us which files to open
             and how each one maps into the Saturn A-bus address space.
-            Caller must have populated all three of rom_dir /
+            Caller must have populated all three of rom_src /
             main_fname / sgi -- enforce here and fall through to the
             dummy default if anything's missing rather than crash on a
             null deref inside CART_STV_Init. */
-         if(rom_dir && main_fname && sgi)
+         if(rom_src && main_fname && sgi)
          {
-            if(!CART_STV_Init(&Cart, rom_dir, main_fname, sgi))
+            if(!CART_STV_Init(&Cart, rom_src, main_fname, sgi))
                return false;
          }
          break;
