@@ -2248,7 +2248,7 @@ bool MDFN_COLD InitCommon(const unsigned cpucache_emumode, const unsigned horrib
 
          BIOSFile = filestream_open(bios_path,
                RETRO_VFS_FILE_ACCESS_READ,
-               RETRO_VFS_FILE_ACCESS_HINT_NONE);
+               RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
 
          if(!BIOSFile)
          {
@@ -2344,7 +2344,8 @@ bool MDFN_COLD InitCommon(const unsigned cpucache_emumode, const unsigned horrib
                return false;
             }
 
-            memset(BIOSROM, 0xFF, 512 * 1024);
+            /* 0xFF past the image; the read writes the rest. */
+            memset((uint8_t*)BIOSROM + bios_size, 0xFF, 512 * 1024 - bios_size);
             /* Short read between get_size and the actual read would
              * leave BIOSROM half-loaded (head: partial BIOS bytes,
              * tail: 0xFF from the memset above), BIOS_SHA256 would
@@ -2627,7 +2628,7 @@ void SS_LoadBackupRAM(void)
 
  brs = filestream_open(MDFN_MakeFName(fpath, sizeof(fpath), MDFNMKF_SAV, 0, "bkr"),
        RETRO_VFS_FILE_ACCESS_READ,
-       RETRO_VFS_FILE_ACCESS_HINT_NONE);
+       RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
 
  if (!brs)
     return;
@@ -2686,7 +2687,7 @@ void SS_LoadCartNV(void)
    nvs = filestream_open(
          MDFN_MakeFName(fpath, sizeof(fpath), MDFNMKF_CART, 0, ext),
          RETRO_VFS_FILE_ACCESS_READ,
-         RETRO_VFS_FILE_ACCESS_HINT_NONE);
+         RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
 
    if (!nvs)
       return;

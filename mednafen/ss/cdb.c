@@ -1323,7 +1323,7 @@ void CDB_Init(void)
   {
    const char* path = MDFN_MakeFName(fpath, sizeof(fpath), MDFNMKF_FIRMWARE, 0, rom_setting);
 
-   fp = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+   fp = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
   }
 
   MPEG_Init(fp);

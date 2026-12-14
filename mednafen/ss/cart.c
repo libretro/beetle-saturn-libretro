@@ -204,7 +204,7 @@ bool CART_Init(const int cart_type, const struct STVROMSource *rom_src, const ch
             const char *path = MDFN_MakeFName(fpath, sizeof(fpath), MDFNMKF_FIRMWARE, 0, path_cxx);
             RFILE      *fp   = filestream_open(path,
                   RETRO_VFS_FILE_ACCESS_READ,
-                  RETRO_VFS_FILE_ACCESS_HINT_NONE);
+                  RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
 
             if(fp)
             {
@@ -224,7 +224,7 @@ bool CART_Init(const int cart_type, const struct STVROMSource *rom_src, const ch
             const char *path = MDFN_MakeFName(fpath, sizeof(fpath), MDFNMKF_FIRMWARE, 0, path_cxx);
             RFILE      *fp   = filestream_open(path,
                   RETRO_VFS_FILE_ACCESS_READ,
-                  RETRO_VFS_FILE_ACCESS_HINT_NONE);
+                  RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
 
             if(fp)
             {
@@ -248,7 +248,7 @@ bool CART_Init(const int cart_type, const struct STVROMSource *rom_src, const ch
             const char *path = MDFN_MakeFName(fpath, sizeof(fpath), MDFNMKF_FIRMWARE, 0, path_cxx);
             RFILE      *fp   = filestream_open(path,
                   RETRO_VFS_FILE_ACCESS_READ,
-                  RETRO_VFS_FILE_ACCESS_HINT_NONE);
+                  RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
 
             if(fp)
             {
