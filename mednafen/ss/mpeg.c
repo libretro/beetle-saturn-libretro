@@ -896,18 +896,18 @@ uint16_t MPEG_GetAuth(void)
 
    HIRQ_MPST is what tells the host to go and read GET_INTERRUPT -- SBL
    names it "notification of MPEG interrupt status" -- so it follows the
-   masked pending set, not the raw one.  Without this a title that waits
+   factors the mask selects.  Without this a title that waits
    on a decode-complete interrupt hangs at exactly the point where
    everything else is working, which is why it is raised here rather
    than anywhere convenient.
 */
 static void RaiseInt(uint32_t bits)
 {
-   const uint32_t before = IntFlags & IntMask;
-
    IntFlags |= bits;
 
-   if((IntFlags & IntMask) != before)
+   /* Each time a factor under its mask bit is set, also one the host
+      has not read since it was last set. */
+   if(bits & IntMask)
       PendingHIRQ |= MPEG_HIRQ_MPST;
 }
 

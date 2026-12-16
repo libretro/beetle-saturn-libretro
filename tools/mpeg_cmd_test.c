@@ -1653,6 +1653,19 @@ int main(void)
       expect_eq("factors cleared by read (hi)", Out[0] & 0xFF, 0);
       expect_eq("factors cleared by read (lo)", Out[1], 0);
 
+      /* MPST is owed each time a factor under the mask is set, also
+         one the host has not read yet.  A video layer connection
+         raises VTRG for each sector with the trigger bit. */
+      MPEG_Reset(true);
+      Cmd(MPEG_CMD_SET_INT_MASK, 0x0000, MPEG_INT_VTRG, 0, 0);
+      Cmd(MPEG_CMD_SET_CONNECTION, 0x0000, 0x00FF, 0x0000, 0x0100 | 0x0007);
+      MPEG_FeedSector(ps, 64, 0x10, 0x07);
+      expect_true("MPST owed for a trigger",
+                  (MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPST) != 0);
+      MPEG_FeedSector(ps, 64, 0x10, 0x07);
+      expect_true("MPST owed again before the factor is read",
+                  (MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPST) != 0);
+
       /* Sector trigger and EOR submode bits become factors, and only
          for the streams the sector actually carried. */
       MPEG_Reset(true);
