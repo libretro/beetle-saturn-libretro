@@ -1736,7 +1736,7 @@ static MDFN_HOT void ScanVideoStartCodes(const uint8_t *data, uint32_t len)
 
 /* A sector reached the decoder for this stream.  Two sectors end
    preparation 1; audio then transfers, video waits in preparation 2 for
-   its start condition, checked in VideoTransfers(). */
+   its start condition, checked in VideoPrepared(). */
 static void StreamFed(bool video)
 {
    uint8_t *st = video ? &VState : &AState;
@@ -1758,9 +1758,11 @@ static void StreamFed(bool video)
    UpdateActionStatus();
 }
 
-/* Whether video may decode.  A stream with no connection is decoded as
-   it comes, which is how sectors fed directly are handled. */
-static bool VideoTransfers(void)
+/* Whether video has started its transfer, which it does from
+   preparation 2 once the STD buffer and 16 KiB more are buffered.  A
+   stream with no connection is decoded as it comes, which is how sectors
+   fed directly are handled. */
+static bool VideoPrepared(void)
 {
    if(VState == MPEG_ASTV_PRE1)
       return false;
@@ -1773,6 +1775,15 @@ static bool VideoTransfers(void)
       VState = MPEG_ASTV_TRNS;
       UpdateActionStatus();
    }
+
+   return true;
+}
+
+/* Whether video may decode. */
+static bool VideoTransfers(void)
+{
+   if(!VideoPrepared())
+      return false;
 
    /* Synchronous playback starts audio with the first picture, so the
       first picture waits for audio to be ready to start with it; a
@@ -2758,6 +2769,11 @@ void MPEG_Update(int64_t clocks)
       FrameAccum -= period;
 
       VCounter = (uint16_t)(VCounter + 1);
+
+      /* Video in preparation 2 starts its transfer at an interval,
+         whether or not a picture is decoded in it: paused, in slow
+         playback or with host-synced decode too. */
+      VideoPrepared();
 
       /* Host-synced decode: the card waits for OUT_DECSYNC rather than
          decoding on its own VSYNC.  VCounter still advances, since it

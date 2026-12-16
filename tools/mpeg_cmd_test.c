@@ -1951,6 +1951,48 @@ int main(void)
       expect_true("the new connection takes a sector", MPEG_WantsSector(0x02));
    }
 
+   /* --- 16d. Video transfer start --------------------------------- */
+   printf("[video transfer start]\n");
+   {
+      /* Video in preparation 2 starts its transfer at an interval once
+         the STD buffer and 16 KiB more are buffered, also when no
+         picture is decoded: paused, and with host-synced decode. */
+      const int64_t frame_ntsc = ((int64_t)((11289600ULL * 1001) / 30000)) << 32;
+      static uint8_t es[2324];
+      unsigned pass, i;
+
+      /* A sequence header with a vbv_buffer_size of 1, 2048 bytes. */
+      es[0] = 0x00; es[1] = 0x00; es[2]  = 0x01; es[3]  = 0xB3;
+      es[4] = 0x16; es[5] = 0x00; es[6]  = 0xF0; es[7]  = 0x14;
+      es[8] = 0xFF; es[9] = 0xFF; es[10] = 0xE0; es[11] = 0x08;
+
+      for(pass = 0; pass < 2; pass++)
+      {
+         MPEG_Reset(true);
+
+         if(pass)
+            Cmd(MPEG_CMD_SET_MODE, 0x00FF, (MPEG_DEC_HOST << 8) | 0x00FF, 0xFF00, 0);
+         else
+            Cmd(MPEG_CMD_SET_DECMETHOD, 0x00FF, MPEG_INTVL_HOLD, 0, MPEG_NOCHG16);
+
+         Cmd(MPEG_CMD_SET_CONNECTION, 0x0000, 0x00FF, 0x0000, 0x0100 | 0x0007);
+
+         /* 2048 + 16384 bytes: eight sectors. */
+         for(i = 0; i < 8; i++)
+            MPEG_FeedSector(es, sizeof(es), 0x00, 0x07);
+
+         Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+         expect_eq("buffered, before an interval: preparation 2",
+                   Out[0] & 0x07, MPEG_ASTV_PRE2);
+
+         MPEG_Update(frame_ntsc);
+         Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+         expect_eq(pass ? "host-synced: transfer at an interval"
+                        : "paused: transfer at an interval",
+                   Out[0] & 0x07, MPEG_ASTV_TRNS);
+      }
+   }
+
    /* --- 17. Double init must not leak ----------------------------- */
    printf("[double init]\n");
    expect_true("re-init", MPEG_Init(NULL));
