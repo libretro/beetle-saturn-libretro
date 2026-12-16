@@ -1169,6 +1169,15 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
          /* Registering the current stream starts preparation. */
          if(!which)
          {
+            /* Partition 0xFF cuts the connection, and a cut during
+               preparation stops the part. */
+            if(vid && Con[0].vidbufnum == MPEG_NUL_SEL
+               && (VState == MPEG_ASTV_PRE1 || VState == MPEG_ASTV_PRE2))
+               VState = MPEG_ASTV_STOP;
+            if(aud && Con[0].audbufnum == MPEG_NUL_SEL
+               && (AState == MPEG_ASTV_PRE1 || AState == MPEG_ASTV_PRE2))
+               AState = MPEG_ASTV_STOP;
+
             /* A new stream: its first picture and first audio output
                are reported again (VOSTRT, AOSTRT), which is what the
                Video CD player waits for after a track change. */

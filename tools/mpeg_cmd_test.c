@@ -312,6 +312,11 @@ int main(void)
    expect_eq("audio left alone stays stopped", Out[0] & 0x70, MPEG_ASTA_STOP);
    expect_eq("video connected is prepared",    Out[0] & 0x07, MPEG_ASTV_PRE1);
 
+   /* Cutting the connection during preparation stops the part. */
+   Cmd(MPEG_CMD_SET_CONNECTION, 0x0080, 0x0000, 0x0000, 0x00FF);
+   Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+   expect_eq("a cut in preparation stops the video", Out[0] & 0x07, MPEG_ASTV_STOP);
+
    /* --- 6. Stream round trip -------------------------------------- */
    printf("[stream]\n");
    Cmd(MPEG_CMD_SET_STREAM, 0x000E, 0x0102, 0x00E0, 0x0304);
