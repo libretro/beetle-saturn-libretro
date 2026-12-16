@@ -43,23 +43,39 @@ int MDFNSS_StateAction(void *st, int load, int data_only,
    return 1;
 }
 
-/* The harness never opens a real ROM, so these only need to link. */
+/* The harness never opens a real ROM.  MPEG_Init(TEST_ROM) reads a
+   stand-in through these, which is enough for MPEG_Auth() to succeed. */
+static uint8_t TestROM[16];
+static int64_t TestROMPos;
+
+#define TEST_ROM ((RFILE *)(void *)TestROM)
+
 int64_t filestream_seek(RFILE *stream, int64_t offset, int seek_position)
 {
-   (void)stream; (void)offset; (void)seek_position;
-   return -1;
+   if(stream != TEST_ROM)
+      return -1;
+
+   TestROMPos = offset;
+   if(seek_position == RETRO_VFS_SEEK_POSITION_END)
+      TestROMPos += (int64_t)sizeof(TestROM);
+
+   return 0;
 }
 
 int64_t filestream_tell(RFILE *stream)
 {
-   (void)stream;
-   return -1;
+   return (stream == TEST_ROM) ? TestROMPos : -1;
 }
 
 int64_t filestream_read(RFILE *stream, void *data, int64_t len)
 {
-   (void)stream; (void)data; (void)len;
-   return -1;
+   if(stream != TEST_ROM || TestROMPos < 0 || TestROMPos + len > (int64_t)sizeof(TestROM))
+      return -1;
+
+   memcpy(data, TestROM + TestROMPos, (size_t)len);
+   TestROMPos += len;
+
+   return len;
 }
 
 /* ---- harness ----------------------------------------------------- */
@@ -1991,6 +2007,37 @@ int main(void)
                         : "paused: transfer at an interval",
                    Out[0] & 0x07, MPEG_ASTV_TRNS);
       }
+   }
+
+   /* --- 16e. MPCM at each interval -------------------------------- */
+   printf("[interval MPCM]\n");
+   {
+      /* The CD block raises MPCM at each interval while the card is
+         on, which INIT with CR2 bit 0 set does on an authenticated card
+         and INIT without it undoes. */
+      const int64_t frame_ntsc = ((int64_t)((11289600ULL * 1001) / 30000)) << 32;
+
+      expect_true("MPEG_Init with a ROM", MPEG_Init(TEST_ROM));
+      MPEG_Auth();
+      expect_true("authenticated", MPEG_GetAuth() != 0);
+
+      (void)MPEG_TakePendingHIRQ();
+      MPEG_Update(frame_ntsc);
+      expect_eq("no MPCM at an interval before INIT",
+                MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPCM, 0);
+
+      Cmd(MPEG_CMD_INIT, 0, 0x0001, 0, 0);
+      MPEG_Update(frame_ntsc);
+      expect_eq("MPCM at an interval once the card is on",
+                MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPCM, MPEG_HIRQ_MPCM);
+      MPEG_Update(frame_ntsc);
+      expect_eq("MPCM at the next interval",
+                MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPCM, MPEG_HIRQ_MPCM);
+
+      Cmd(MPEG_CMD_INIT, 0, 0x0000, 0, 0);
+      MPEG_Update(frame_ntsc);
+      expect_eq("no MPCM at an interval once the card is off",
+                MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPCM, 0);
    }
 
    /* --- 17. Double init must not leak ----------------------------- */

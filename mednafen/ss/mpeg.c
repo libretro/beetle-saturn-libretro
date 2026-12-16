@@ -162,6 +162,10 @@ static uint32_t CardROMSize;
    0xE2 has read the program out. */
 static uint16_t AuthState;
 
+/* The card is on: INIT with CR2 bit 0 set on an authenticated card turns
+   it on, and INIT without it turns it off. */
+static bool CardOn;
+
 /* MPEG interrupt register.  24 bits wide: CR1's low byte carries bits
    23..16 and CR2 carries bits 15..0.  Bit assignments are SBL 6.01's
    CDC_MPINT_*, mirrored into mpeg.h. */
@@ -702,6 +706,7 @@ void MPEG_Reset(bool powering_up)
    unsigned i;
 
    AuthState    = 0;
+   CardOn       = false;
 
    IntFlags     = 0;
    IntMask      = 0;
@@ -997,6 +1002,8 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
          out[1] = 0;
          out[2] = 0;
          out[3] = 0;
+
+         CardOn = AuthState && (cd[1] & 0x0001);
 
          IntFlags    = 0;
          PendingHIRQ = 0;
@@ -2770,6 +2777,11 @@ void MPEG_Update(int64_t clocks)
 
       VCounter = (uint16_t)(VCounter + 1);
 
+      /* The CD block raises MPCM at each interval while the card is on,
+         not only after a command. */
+      if(CardOn)
+         PendingHIRQ |= MPEG_HIRQ_MPCM;
+
       /* Video in preparation 2 starts its transfer at an interval,
          whether or not a picture is decoded in it: paused, in slow
          playback or with host-synced decode too. */
@@ -2877,6 +2889,7 @@ void MPEG_StateAction(StateMem *sm, const unsigned load, const bool data_only)
    {
       SFVAR(Present),
       SFVAR(AuthState),
+      SFVAR(CardOn),
 
       SFVAR(IntFlags),
       SFVAR(IntMask),
