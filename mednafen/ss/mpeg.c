@@ -966,7 +966,9 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
 
       case MPEG_CMD_GET_INTERRUPT:
       {
-         const uint32_t pending = IntFlags & IntMask;
+         /* Every factor set, under the mask or not.  The mask selects
+            only the factors that raise MPST. */
+         const uint32_t pending = IntFlags & 0xFFFFFF;
 
          out[0] = ((uint16_t)base_status << 8) | ((pending >> 16) & 0xFF);
          out[1] = (uint16_t)pending;

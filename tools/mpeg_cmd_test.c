@@ -1590,8 +1590,9 @@ int main(void)
       MPEG_Reset(true);
       Cmd(MPEG_CMD_SET_STREAM, 0x0000, 0xFF00, 0x0000, 0xFF00);
 
-      /* Masked off, nothing may be reported and no HIRQ may be owed --
-         this is the whole point of the mask. */
+      /* Masked off, no HIRQ may be owed.  GET_INTERRUPT still reports
+         the factors and clears them: the mask selects only the factors
+         that raise MPST. */
       Cmd(MPEG_CMD_SET_INT_MASK, 0x0000, 0x0000, 0, 0);
       (void)MPEG_TakePendingHIRQ();
 
@@ -1605,10 +1606,16 @@ int main(void)
          MPEG_FeedSector(ps + i, (uint32_t)chunk, 0x00, 0xFF);
       }
 
-      Cmd(MPEG_CMD_GET_INTERRUPT, 0, 0, 0, 0);
-      expect_eq  ("masked: nothing reported (hi)", Out[0] & 0xFF, 0);
-      expect_eq  ("masked: nothing reported (lo)", Out[1], 0);
       expect_true("masked: no MPST owed", MPEG_TakePendingHIRQ() == 0);
+
+      Cmd(MPEG_CMD_GET_INTERRUPT, 0, 0, 0, 0);
+      pend = ((uint32_t)(Out[0] & 0xFF) << 16) | Out[1];
+      expect_true("masked: video stream ready reported", (pend & MPEG_INT_VSRDY) != 0);
+      expect_true("masked: audio stream ready reported", (pend & MPEG_INT_ASRDY) != 0);
+
+      Cmd(MPEG_CMD_GET_INTERRUPT, 0, 0, 0, 0);
+      expect_eq  ("masked: factors cleared by read (hi)", Out[0] & 0xFF, 0);
+      expect_eq  ("masked: factors cleared by read (lo)", Out[1], 0);
 
       /* Unmask everything and re-feed.  Both stream-ready factors must
          appear, and MPST must be owed to the CD block -- without that
