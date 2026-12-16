@@ -1198,6 +1198,10 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
             }
             if(aud && Con[0].audbufnum != MPEG_NUL_SEL && AState == MPEG_ASTV_STOP)
             {
+               /* Input a stopped stream left undecoded would hold the
+                  new stream's sectors out, and its preparation waits
+                  for them. */
+               ClearAudioInput();
                AState = MPEG_ASTV_PRE1;
                APrepSectors = 0;
                AudioStarted = false;

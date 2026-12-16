@@ -1926,6 +1926,31 @@ int main(void)
       }
    }
 
+   /* --- 16c. A new audio connection ------------------------------- */
+   printf("[new audio connection]\n");
+   {
+      /* An audio stream that ends on the EOR bit before its input is
+         decoded leaves that input behind.  A new audio connection starts
+         without it, so its sectors are taken. */
+      static uint8_t es[2324];
+      unsigned i;
+
+      MPEG_Reset(false);
+      Cmd(MPEG_CMD_SET_CONNECTION, MPEG_CMOD_EOR | MPEG_CMOD_DEL,
+          (MPEG_LAY_ES << 8) | 0x01, 0x0000, 0x00FF);
+
+      for(i = 0; i < 7; i++)
+         MPEG_FeedSector(es, sizeof(es), (i == 6) ? 0x01 : 0x00, 0x01);
+
+      Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+      expect_eq("EOR stops the audio", Out[0] & 0x70, MPEG_ASTA_STOP);
+
+      Cmd(MPEG_CMD_SET_CONNECTION, MPEG_CMOD_DEL,
+          (MPEG_LAY_ES << 8) | 0x02, 0x0000, 0x00FF);
+      expect_eq  ("nothing of the stopped stream is left", MPEG_GetESFill(false), 0);
+      expect_true("the new connection takes a sector", MPEG_WantsSector(0x02));
+   }
+
    /* --- 17. Double init must not leak ----------------------------- */
    printf("[double init]\n");
    expect_true("re-init", MPEG_Init(NULL));
