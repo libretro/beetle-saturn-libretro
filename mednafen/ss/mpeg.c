@@ -1145,14 +1145,26 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
       break;
 
       case MPEG_CMD_SET_CONNECTION:
+      {
+         /* Bit 7 of a part's mode leaves that part alone. */
+         const bool aud = !(cd[0] & 0x80);
+         const bool vid = !(cd[2] & 0x80);
+
          which = (cd[2] >> 8) ? 1 : 0;
 
-         Con[which].audcon    = cd[0] & 0xFF;
-         Con[which].audlay    = cd[1] >> 8;
-         Con[which].audbufnum = cd[1] & 0xFF;
-         Con[which].vidcon    = cd[2] & 0xFF;
-         Con[which].vidlay    = cd[3] >> 8;
-         Con[which].vidbufnum = cd[3] & 0xFF;
+         if(aud)
+         {
+            Con[which].audcon    = cd[0] & 0xFF;
+            Con[which].audlay    = cd[1] >> 8;
+            Con[which].audbufnum = cd[1] & 0xFF;
+         }
+
+         if(vid)
+         {
+            Con[which].vidcon    = cd[2] & 0xFF;
+            Con[which].vidlay    = cd[3] >> 8;
+            Con[which].vidbufnum = cd[3] & 0xFF;
+         }
 
          /* Registering the current stream starts preparation. */
          if(!which)
@@ -1160,14 +1172,14 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
             /* A new stream: its first picture and first audio output
                are reported again (VOSTRT, AOSTRT), which is what the
                Video CD player waits for after a track change. */
-            if(Con[0].vidbufnum != MPEG_NUL_SEL && VState == MPEG_ASTV_STOP)
+            if(vid && Con[0].vidbufnum != MPEG_NUL_SEL && VState == MPEG_ASTV_STOP)
             {
                VState = MPEG_ASTV_PRE1;
                VPrepSectors = 0;
                VideoStarted = false;
                SyncWait = 0;
             }
-            if(Con[0].audbufnum != MPEG_NUL_SEL && AState == MPEG_ASTV_STOP)
+            if(aud && Con[0].audbufnum != MPEG_NUL_SEL && AState == MPEG_ASTV_STOP)
             {
                AState = MPEG_ASTV_PRE1;
                APrepSectors = 0;
@@ -1178,7 +1190,8 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
 
          MPEGReport(base_status, out);
          *hirq |= MPEG_HIRQ_MPCM;
-         break;
+      }
+      break;
 
       case MPEG_CMD_GET_CONNECTION:
          which = (cd[2] >> 8) ? 1 : 0;

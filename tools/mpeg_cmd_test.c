@@ -288,15 +288,29 @@ int main(void)
 
    /* Bank select lives in CR3's high byte; writing "next" must not
       disturb "current". */
-   Cmd(MPEG_CMD_SET_CONNECTION, 0x0077, 0x8899, 0x01AA, 0xBBCC);
+   Cmd(MPEG_CMD_SET_CONNECTION, 0x0077, 0x8899, 0x012A, 0xBBCC);
    Cmd(MPEG_CMD_GET_CONNECTION, 0, 0, 0x0100, 0);
    expect_eq("next CR1", Out[0], 0x0177);
    expect_eq("next CR2", Out[1], 0x8899);
-   expect_eq("next CR3", Out[2], 0x00AA);
+   expect_eq("next CR3", Out[2], 0x002A);
    expect_eq("next CR4", Out[3], 0xBBCC);
 
    Cmd(MPEG_CMD_GET_CONNECTION, 0, 0, 0x0000, 0);
    expect_eq("current bank undisturbed", Out[1], 0x2233);
+
+   /* Bit 7 of a part's mode leaves that part alone. */
+   Cmd(MPEG_CMD_SET_CONNECTION, 0x0080, 0x1234, 0x0180, 0x5678);
+   Cmd(MPEG_CMD_GET_CONNECTION, 0, 0, 0x0100, 0);
+   expect_eq("no change keeps the next audio", Out[1], 0x8899);
+   expect_eq("no change keeps the next video", Out[3], 0xBBCC);
+
+   /* A part left alone is not started, whatever its connection held
+      when it stopped. */
+   Cmd(MPEG_CMD_INIT, 0, 0, 0, 0);
+   Cmd(MPEG_CMD_SET_CONNECTION, 0x0080, 0x0000, 0x0000, 0x0007);
+   Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+   expect_eq("audio left alone stays stopped", Out[0] & 0x70, MPEG_ASTA_STOP);
+   expect_eq("video connected is prepared",    Out[0] & 0x07, MPEG_ASTV_PRE1);
 
    /* --- 6. Stream round trip -------------------------------------- */
    printf("[stream]\n");
