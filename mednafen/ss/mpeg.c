@@ -1022,6 +1022,14 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
 
          VState       = MPEG_ASTV_STOP;
          AState       = MPEG_ASTV_STOP;
+
+         /* Both parts stop with no connection, current or next. */
+         for(which = 0; which < 2; which++)
+         {
+            Con[which].audbufnum = MPEG_NUL_SEL;
+            Con[which].vidbufnum = MPEG_NUL_SEL;
+         }
+
          UpdateActionStatus();
          PictureInfo  = 0;
          AudioStatus  = MPEG_STA_BEMPTY;

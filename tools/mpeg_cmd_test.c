@@ -317,6 +317,16 @@ int main(void)
    Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
    expect_eq("a cut in preparation stops the video", Out[0] & 0x07, MPEG_ASTV_STOP);
 
+   /* INIT stops both parts with no connection, current or next. */
+   Cmd(MPEG_CMD_SET_CONNECTION, 0x0000, 0x0001, 0x0000, 0x0002);
+   Cmd(MPEG_CMD_INIT, 0, 0, 0, 0);
+   Cmd(MPEG_CMD_GET_CONNECTION, 0, 0, 0x0000, 0);
+   expect_eq("INIT drops the current audio partition", Out[1] & 0xFF, MPEG_NUL_SEL);
+   expect_eq("INIT drops the current video partition", Out[3] & 0xFF, MPEG_NUL_SEL);
+   Cmd(MPEG_CMD_GET_CONNECTION, 0, 0, 0x0100, 0);
+   expect_eq("INIT drops the next audio partition", Out[1] & 0xFF, MPEG_NUL_SEL);
+   expect_eq("INIT drops the next video partition", Out[3] & 0xFF, MPEG_NUL_SEL);
+
    /* --- 6. Stream round trip -------------------------------------- */
    printf("[stream]\n");
    Cmd(MPEG_CMD_SET_STREAM, 0x000E, 0x0102, 0x00E0, 0x0304);
