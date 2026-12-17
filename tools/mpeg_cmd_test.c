@@ -2128,6 +2128,131 @@ int main(void)
                 Out[2] & MPEG_STA_BEMPTY, MPEG_STA_BEMPTY);
    }
 
+   /* --- 16i. Decoded audio in the ring ---------------------------- */
+   printf("[audio ring]\n");
+   {
+      /* What the card's ring gives is the stream's decode, sample for
+         sample, through several laps of the ring, stereo and mono.  The
+         stream is Layer II frames of arbitrary scale factors and
+         samples: 160 kbit/s at 44.1 kHz, 522 bytes each. */
+      enum { NFR = 64, FRSZ = 522, MAXF = NFR * 1152 };
+      static uint8_t es[NFR * FRSZ];
+      static int16_t ref[MAXF * 2];
+      static int16_t got[MAXF * 2];
+      static int16_t one[1152 * 2];
+      unsigned pass;
+
+      for(pass = 0; pass < 2; pass++)
+      {
+         rmp3_stream_t *rs = rmp3_stream_new();
+         uint32_t seed = 0x1234567 + pass;
+         size_t nref = 0, ngot = 0, pos = 0, in_pos = 0;
+         unsigned ch = 0, rate = 0, idle = 0;
+         size_t i;
+
+         /* Bits are allocated to the lowest subbands only, so a frame
+            holds all it codes; what follows the allocation is arbitrary,
+            short of a sync pattern. */
+         memset(es, 0, sizeof(es));
+
+         for(i = 0; i < sizeof(es); i++)
+         {
+            const size_t o = i % FRSZ;
+
+            seed = seed * 1664525 + 1013904223;
+
+            if(o >= 28 && o < 300)
+               es[i] = (uint8_t)(seed >> 24) & 0x7F;
+         }
+
+         for(i = 0; i < NFR; i++)
+         {
+            es[i * FRSZ + 0] = 0xFF;
+            es[i * FRSZ + 1] = 0xFD;
+            es[i * FRSZ + 2] = 0x90;
+            es[i * FRSZ + 3] = pass ? 0xC0 : 0x00;
+            es[i * FRSZ + 4] = 0x33;
+            es[i * FRSZ + 5] = 0x33;
+         }
+
+         /* The reference: the same bytes through a decoder of the
+            test's own. */
+         expect_true("reference decoder", rs != NULL);
+         if(!rs)
+            break;
+
+         rmp3_stream_set_eof(rs);
+         for(;;)
+         {
+            size_t rd = 0, wr = 0, k;
+            int    st;
+
+            rmp3_stream_set_in(rs, es + in_pos, sizeof(es) - in_pos);
+            rmp3_stream_set_out_s16(rs, one, 1152);
+            st = rmp3_stream_process(rs, &rd, &wr);
+            in_pos += rd;
+
+            rmp3_stream_info(rs, &ch, &rate);
+
+            for(k = 0; k < wr && nref < MAXF; k++, nref++)
+            {
+               ref[nref * 2 + 0] = (ch >= 2) ? one[k * 2 + 0] : one[k];
+               ref[nref * 2 + 1] = (ch >= 2) ? one[k * 2 + 1] : one[k];
+            }
+
+            if(st != RMP3_STREAM_OK || (!rd && !wr))
+               break;
+         }
+         rmp3_stream_free(rs);
+
+         expect_eq  (pass ? "mono stream" : "stereo stream", ch, pass ? 1 : 2);
+         expect_true("the reference laps the ring", nref > 2 * 22050);
+
+         MPEG_Reset(true);
+         Cmd(MPEG_CMD_SET_CONNECTION, MPEG_CMOD_EOR | MPEG_CMOD_DEL,
+             (MPEG_LAY_ES << 8) | 0x01, 0x0080, 0x0000);
+
+         while(idle < 4 && ngot < MAXF)
+         {
+            uint32_t n;
+
+            if(pos < sizeof(es))
+            {
+               size_t chunk = sizeof(es) - pos;
+
+               if(chunk > 2324)
+                  chunk = 2324;
+
+               /* The last sector ends the record, so the card decodes
+                  the stream's tail too. */
+               MPEG_FeedSector(es + pos, (uint32_t)chunk,
+                               (pos + chunk == sizeof(es)) ? 0x01 : 0x00, 0x01);
+               pos += chunk;
+            }
+
+            MPEG_RunFrame();
+
+            n = MPEG_ReadAudio(got + ngot * 2, (uint32_t)(MAXF - ngot));
+            ngot += n;
+            idle  = (n || pos < sizeof(es)) ? 0 : idle + 1;
+         }
+
+         expect_eq("the card decodes the whole stream", ngot, nref);
+         expect_true(pass ? "mono: the ring gives the decode"
+                          : "stereo: the ring gives the decode",
+                     ngot && !memcmp(got, ref, ngot * 2 * sizeof(int16_t)));
+
+         {
+            size_t nz = 0;
+
+            for(i = 0; i < ngot * 2; i++)
+               nz += got[i] != 0;
+
+            expect_true("the decode is not silence", nz > ngot);
+         }
+      }
+   }
+
    /* --- 16h. Card on state across a state load -------------------- */
    printf("[card on after a load]\n");
    {

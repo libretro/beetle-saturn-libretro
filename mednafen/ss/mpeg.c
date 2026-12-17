@@ -2374,6 +2374,27 @@ static void ARing_Push(const int16_t *pcm, uint32_t frames, uint32_t channels)
    }
 }
 
+/* Frames the decoder wrote at the ring's write position, in the stream's
+   own channel layout, become the ring's: a mono stream's are spread to
+   pairs where they lie, from the last one back. */
+static void ARing_Commit(uint32_t frames, uint32_t channels)
+{
+   if(channels < 2)
+   {
+      int16_t *p = ARing + ARing_WP * 2;
+      uint32_t i = frames;
+
+      while(i--)
+         p[i * 2 + 1] = p[i * 2] = p[i];
+   }
+
+   ARing_WP += frames;
+   if(ARing_WP >= MPEG_ARING_FRAMES)
+      ARing_WP -= MPEG_ARING_FRAMES;
+
+   ARing_Count += frames;
+}
+
 /* Mute is live rather than baked in on the way to the ring, so a title
    toggling it hears the change immediately instead of after whatever is
    already buffered has drained.  The default value has its own bit, so
@@ -2502,13 +2523,20 @@ static void RunAudio(void)
       uint32_t take  = (avail > sizeof(staging)) ? (uint32_t)sizeof(staging) : avail;
       size_t   read  = 0;
       size_t   wrote = 0;
+      int16_t *pcm   = APCM;
       int      st;
 
       if(!take && !AEndPending)
          break;
 
       rmp3_stream_set_in(Audio, FIFO_Window(&AFIFO, staging, take), take);
-      rmp3_stream_set_out_s16(Audio, APCM, RMP3_MAX_SAMPLES_PER_FRAME / 2);
+      /* The decoder writes into the ring itself where the run up to
+         the ring's end takes a whole frame.  The ring is under its hold
+         level here, so that run is free. */
+      if(ARing && ARing_WP + RMP3_MAX_SAMPLES_PER_FRAME / 2 <= MPEG_ARING_FRAMES)
+         pcm = ARing + ARing_WP * 2;
+
+      rmp3_stream_set_out_s16(Audio, pcm, RMP3_MAX_SAMPLES_PER_FRAME / 2);
 
       /* The window holds the rest of the stream that ended. */
       if(AEndPending && take == avail)
@@ -2536,7 +2564,10 @@ static void RunAudio(void)
          if(!ARateStep)
             ARateStep = 1U << 16;
 
-         ARing_Push(APCM, (uint32_t)wrote, AudioChannels);
+         if(pcm == APCM)
+            ARing_Push(APCM, (uint32_t)wrote, AudioChannels);
+         else
+            ARing_Commit((uint32_t)wrote, AudioChannels);
 
          AudioStatus = MPEG_STA_DEC | MPEG_STA_OUTL
                      | ((AudioChannels >= 2) ? MPEG_STA_OUTR : 0);
