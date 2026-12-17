@@ -140,6 +140,8 @@ static void SH7095_DoIDIF_INLINE_C1_I0(SH7095* z);
 static void SH7095_DoIDIF_INLINE_C1_I1(SH7095* z);
 MDFN_HIDE void SH7095_DoIDIF_NI_C0_I0(SH7095* z);   /* exported: sh7095_jit handlers call it */
 static void SH7095_DoIDIF_NI_C0_I1(SH7095* z);
+static sscpu_timestamp_t SH7095_DoIDIF_TS_C0_I0(SH7095* z, sscpu_timestamp_t ts);
+static sscpu_timestamp_t SH7095_DoIDIF_TS_C0_I1(SH7095* z, sscpu_timestamp_t ts);
 static void SH7095_DoIDIF_NI_C1_I0(SH7095* z);
 static void SH7095_DoIDIF_NI_C1_I1(SH7095* z);
 static void SH7095_ExtBusWrite_INLINE_SP0_u8(SH7095* z, uint32_t A, uint8_t V);
@@ -4946,9 +4948,22 @@ do {										\
  }										\
  else										\
  {										\
-  if(IntPreventNext) SH7095_DoIDIF_NI_C0_I1(z);						\
-  else               SH7095_DoIDIF_NI_C0_I0(z);						\
+  if(IntPreventNext) z->timestamp = SH7095_DoIDIF_TS_C0_I1(z, z->timestamp);		\
+  else               z->timestamp = SH7095_DoIDIF_TS_C0_I0(z, z->timestamp);		\
  }										\
+} while(0)
+
+/* An op's first DoIDIF: nothing has moved the timestamp since the step
+ * read it, so the read is the step's own (step_ts), kept in a register
+ * across the dispatch. */
+#define DoIDIF_FIRST(IntPreventNext)						\
+do {										\
+ if(EmulateICache)								\
+  DoIDIF(IntPreventNext);							\
+ else if(IntPreventNext)							\
+  z->timestamp = SH7095_DoIDIF_TS_C0_I1(z, step_ts);				\
+ else										\
+  z->timestamp = SH7095_DoIDIF_TS_C0_I0(z, step_ts);				\
 } while(0)
 
 #define OnChipRegRead(T, A)							\
@@ -5044,6 +5059,29 @@ static INLINE void SH7095_DoIDIF_INLINE_C1_I1(SH7095* z)
  DoIDIF_MACRO(true);
 }
 
+/* DoIDIF without the instruction cache, on a timestamp that is passed
+ * in and returned instead of read from and written to the CPU: the same
+ * decode, fetch timing and fetch as DoIDIF_MACRO, with the timestamp
+ * kept in a register across the call. */
+#define SH7095_DOIDIF_TS_BODY(IntPreventNext)						\
+ DoID(IntPreventNext);									\
+ if(ts < (z->MA_until - ((int32_t)(z->PC & 0x2) << 28)))				\
+  ts = z->MA_until;									\
+ z->Pipe_IF = *(uint16_t*)(SH7095_FastMap[z->PC >> SH7095_EXT_MAP_GRAN_BITS] + z->PC);	\
+ if(MDFN_UNLIKELY((int32_t)z->PC < 0))							\
+  z->Pipe_IF = SH7095_Cache_ReadDataArray_u16(z, z->PC);				\
+ return ts + 1;
+
+static NO_INLINE MDFN_HOT sscpu_timestamp_t SH7095_DoIDIF_TS_C0_I0(SH7095* z, sscpu_timestamp_t ts)
+{
+ SH7095_DOIDIF_TS_BODY(false)
+}
+
+static NO_INLINE MDFN_HOT sscpu_timestamp_t SH7095_DoIDIF_TS_C0_I1(SH7095* z, sscpu_timestamp_t ts)
+{
+ SH7095_DOIDIF_TS_BODY(true)
+}
+
 MDFN_HIDE NO_INLINE MDFN_HOT void SH7095_DoIDIF_NI_C0_I0(SH7095* z)
 {
  SH7095_DoIDIF_INLINE_C0_I0(z);
@@ -5085,6 +5123,8 @@ FORCE_INLINE void SH7095_Step_w0_C0(SH7095* z)
  const uint32_t instr = (uint16_t)z->Pipe_ID;
  const unsigned instr_nyb1 = (instr >> 4) & 0xF;
  const unsigned instr_nyb2 = (instr >> 8) & 0xF;
+ const sscpu_timestamp_t step_ts = z->timestamp;   /* see DoIDIF_FIRST */
+ (void)step_ts;
 // asm volatile("":: "a"(instr_nyb1), "d"(instr_nyb2));
  //
  #include "sh7095_ops.inc"
@@ -5271,6 +5311,8 @@ FORCE_INLINE void SH7095_Step_w0_C1(SH7095* z)
  const uint32_t instr = (uint16_t)z->Pipe_ID;
  const unsigned instr_nyb1 = (instr >> 4) & 0xF;
  const unsigned instr_nyb2 = (instr >> 8) & 0xF;
+ const sscpu_timestamp_t step_ts = z->timestamp;   /* see DoIDIF_FIRST */
+ (void)step_ts;
  //
  #include "sh7095_ops.inc"
  //
@@ -5291,6 +5333,8 @@ FORCE_INLINE void SH7095_Step_w1_C0(SH7095* z)
  const uint32_t instr = (uint16_t)z->Pipe_ID;
  const unsigned instr_nyb1 = (instr >> 4) & 0xF;
  const unsigned instr_nyb2 = (instr >> 8) & 0xF;
+ const sscpu_timestamp_t step_ts = z->timestamp;   /* see DoIDIF_FIRST */
+ (void)step_ts;
  //
  #include "sh7095_ops.inc"
  //
@@ -5298,6 +5342,7 @@ FORCE_INLINE void SH7095_Step_w1_C0(SH7095* z)
 
 #undef CHECK_EXIT_RESUME
 #undef DoIDIF
+#undef DoIDIF_FIRST
 #undef OnChipRegRead
 #undef ExtBusRead
 #undef ExtBusWrite
@@ -5323,6 +5368,7 @@ FORCE_INLINE void SH7095_Step_w1_C0(SH7095* z)
 #endif
 
 #define DoIDIF(IntPreventNext) DoIDIF_MACRO(IntPreventNext)
+#define DoIDIF_FIRST(IntPreventNext) DoIDIF_MACRO(IntPreventNext)
 
 #define OnChipRegRead(T, A)							\
         ( (sizeof(T) == 1) ? (T)OnChipRegRead_NI_u8(A)				\
@@ -5424,6 +5470,7 @@ NO_CLONE NO_INLINE MDFN_HOT void SH7095_RunSlaveUntil(SH7095* z, const sscpu_tim
  #pragma GCC pop_options
 #endif
 #undef DoIDIF
+#undef DoIDIF_FIRST
 #undef OnChipRegRead
 #undef ExtBusRead
 #undef ExtBusWrite

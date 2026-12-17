@@ -4,8 +4,8 @@ switch(z->Pipe_ID >> 24)
 
  #define PART_OP_NORMIDIF { DoIDIF(false); }
  
- #define BEGIN_OP(x)		OP_##x { PART_OP_NORMIDIF
- #define BEGIN_OP_FUDGEIF(x)	OP_##x { if(EmulateICache) { z->UCRead_IF_Kludge = false; } DoIDIF(false); if(EmulateICache) { z->timestamp -= z->UCRead_IF_Kludge; }
+ #define BEGIN_OP(x)		OP_##x { DoIDIF_FIRST(false);
+ #define BEGIN_OP_FUDGEIF(x)	OP_##x { if(EmulateICache) { z->UCRead_IF_Kludge = false; } DoIDIF_FIRST(false); if(EmulateICache) { z->timestamp -= z->UCRead_IF_Kludge; }
  #define BEGIN_OP_DLYIDIF(x)	OP_##x {
 
  // "Interrupt-disabled" instruction(blocks interrupt from being taken for next instruction).
