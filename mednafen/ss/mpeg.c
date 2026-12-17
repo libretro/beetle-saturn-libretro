@@ -496,6 +496,22 @@ static MDFN_HOT uint32_t FIFO_Peek(const MPEG_FIFO *f, uint8_t *dst, uint32_t le
    return got;
 }
 
+/* The front len bytes as one run for a decoder to read: lent where they
+   lie in the ring, and gathered into stage only when the ring's end
+   splits them. */
+static MDFN_HOT const uint8_t *FIFO_Window(const MPEG_FIFO *f, uint8_t *stage, uint32_t len)
+{
+   if(!f->data || !len)
+      return stage;
+
+   if(f->rp + len <= f->size)
+      return f->data + f->rp;
+
+   FIFO_Peek(f, stage, len);
+
+   return stage;
+}
+
 static MDFN_HOT void FIFO_Drop(MPEG_FIFO *f, uint32_t len)
 {
    if(!f->data)
@@ -2491,9 +2507,7 @@ static void RunAudio(void)
       if(!take && !AEndPending)
          break;
 
-      FIFO_Peek(&AFIFO, staging, take);
-
-      rmp3_stream_set_in(Audio, staging, take);
+      rmp3_stream_set_in(Audio, FIFO_Window(&AFIFO, staging, take), take);
       rmp3_stream_set_out_s16(Audio, APCM, RMP3_MAX_SAMPLES_PER_FRAME / 2);
 
       /* The window holds the rest of the stream that ended. */
@@ -2660,8 +2674,7 @@ bool MPEG_RunFrame(void)
       if(take > sizeof(staging))
          take = (uint32_t)sizeof(staging);
 
-      FIFO_Peek(&VFIFO, staging, take);
-      took = rmpeg1_video_write(Video, staging, take);
+      took = rmpeg1_video_write(Video, FIFO_Window(&VFIFO, staging, take), take);
       FIFO_Drop(&VFIFO, (uint32_t)took);
 
       /* Window full and no picture ready: the decoder needs a start
