@@ -306,6 +306,7 @@ static uint32_t VBVBytes;      /* 0 until a sequence header is seen */
 static uint8_t  SeqHdr[8];
 static uint8_t  SeqHdrFill = 8;
 static uint32_t SyncWait;
+static uint32_t ASyncWait;     /* picture periods audio has waited for video */
 
 /*
    End of a video sequence.  rmpeg1_video holds an I or P picture back
@@ -421,6 +422,7 @@ static void ResetSync(void)
    VBVBytes     = 0;
    SeqHdrFill   = 8;
    SyncWait     = 0;
+   ASyncWait    = 0;
    SeqEndPending = false;
    DecodePending = false;
 }
@@ -1218,6 +1220,7 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
                VPrepSectors = 0;
                VideoStarted = false;
                SyncWait = 0;
+               ASyncWait = 0;
             }
             if(aud && Con[0].audbufnum != MPEG_NUL_SEL && AState == MPEG_ASTV_STOP)
             {
@@ -1554,6 +1557,7 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
             VPrepSectors = 0;
             VideoStarted = false;
             SyncWait = 0;
+            ASyncWait = 0;
          }
 
          UpdateActionStatus();
@@ -1833,14 +1837,16 @@ static bool VideoTransfers(void)
 }
 
 /* Whether audio may decode: held until the first picture shows when
-   both streams play synchronously. */
+   both streams play synchronously.  A connection whose first picture
+   never comes stops holding audio after MPEG_SYNC_WAIT picture periods,
+   as video stops waiting for audio. */
 static bool AudioTransfers(void)
 {
    if(AState == MPEG_ASTV_PRE1 || AState == MPEG_ASTV_PRE2)
       return false;
 
    if(PlayMode == 0 && Con[0].vidbufnum != MPEG_NUL_SEL && Con[0].audbufnum != MPEG_NUL_SEL
-      && !VideoStarted)
+      && !VideoStarted && ASyncWait < MPEG_SYNC_WAIT)
       return false;
 
    return true;
@@ -2615,6 +2621,13 @@ bool MPEG_RunFrame(void)
    if(!Present || !Video)
       return false;
 
+   /* A picture period that audio, ready to start, spends waiting for
+      the first picture. */
+   if(!VideoStarted && AState == MPEG_ASTV_TRNS && PlayMode == 0
+      && Con[0].vidbufnum != MPEG_NUL_SEL && Con[0].audbufnum != MPEG_NUL_SEL
+      && ASyncWait < MPEG_SYNC_WAIT)
+      ASyncWait++;
+
    RunAudio();
 
    /* SeqSeen gates the frame-rate follow below and nothing else; the
@@ -3050,6 +3063,7 @@ void MPEG_StateAction(StateMem *sm, const unsigned load, const bool data_only)
       SFVAR(SeqHdr),
       SFVAR(SeqHdrFill),
       SFVAR(SyncWait),
+      SFVAR(ASyncWait),
       SFVAR(SeqEndPending),
       SFVAR(AEndPending),
       SFVAR(AEndBytes),
@@ -3061,9 +3075,12 @@ void MPEG_StateAction(StateMem *sm, const unsigned load, const bool data_only)
    };
 
    /* A state that does not say the card is on holds a card that is
-      off. */
+      off, and audio that has not waited for a picture. */
    if(load)
-      CardOn = false;
+   {
+      CardOn    = false;
+      ASyncWait = 0;
+   }
 
    MDFNSS_StateAction(sm, load, data_only, StateRegs, "MPEG", true);
 

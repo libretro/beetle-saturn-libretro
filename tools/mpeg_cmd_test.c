@@ -2197,6 +2197,50 @@ int main(void)
                 MPEG_GetESFill(true), 0);
    }
 
+   /* --- 16k. Audio held for a picture that never comes ----------- */
+   printf("[audio sync lapse]\n");
+   {
+      /* Synchronous playback holds audio for the first picture.  Video
+         that never gets one, here a stream with no sequence header,
+         holds it for MPEG_SYNC_WAIT picture periods and no longer. */
+      static uint8_t aes[4 * 522];
+      static uint8_t ves[2324];
+      static int16_t pcm[4 * 1152 * 2];
+      unsigned n, heard_at = 0;
+
+      memset(aes, 0, sizeof(aes));
+      for(n = 0; n < 4; n++)
+      {
+         aes[n * 522 + 0] = 0xFF;
+         aes[n * 522 + 1] = 0xFD;
+         aes[n * 522 + 2] = 0x90;
+      }
+      memset(ves, 0x5A, sizeof(ves));
+
+      MPEG_Reset(true);
+      Cmd(MPEG_CMD_SET_CONNECTION, MPEG_CMOD_DEL, (MPEG_LAY_ES << 8) | 0x01,
+          MPEG_CMOD_DEL, (MPEG_LAY_ES << 8) | 0x07);
+
+      for(n = 0; n < 3; n++)
+      {
+         MPEG_FeedSector(aes, sizeof(aes), 0x00, 0x01);
+         MPEG_FeedSector(ves, sizeof(ves), 0x00, 0x07);
+      }
+
+      Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+      expect_eq("audio ready to start", Out[0] & 0x70, MPEG_ASTV_TRNS << 4);
+
+      for(n = 1; n <= 200 && !heard_at; n++)
+      {
+         MPEG_RunFrame();
+         if(MPEG_ReadAudio(pcm, 4 * 1152))
+            heard_at = n;
+      }
+
+      expect_true("no audio while the first picture may still come", heard_at > 100);
+      expect_true("audio once the wait lapses", heard_at && heard_at <= 130);
+   }
+
    /* --- 16i. Decoded audio in the ring ---------------------------- */
    printf("[audio ring]\n");
    {
