@@ -2241,6 +2241,28 @@ int main(void)
       expect_true("audio once the wait lapses", heard_at && heard_at <= 130);
    }
 
+   /* --- 16l. Video buffer at a switch that clears nothing ---------- */
+   printf("[switch without a clear]\n");
+   {
+      /* CDC_PARA_NOCHG as the video clear mode leaves the video buffer
+         as it is; a clear mode empties it. */
+      static uint8_t ves[2324];
+
+      memset(ves, 0x5A, sizeof(ves));
+
+      MPEG_Reset(true);
+      Cmd(MPEG_CMD_SET_CONNECTION, 0x0080, 0x0000,
+          MPEG_CMOD_DEL, (MPEG_LAY_ES << 8) | 0x07);
+      MPEG_FeedSector(ves, sizeof(ves), 0x00, 0x07);
+      expect_eq("video buffered", MPEG_GetESFill(true), sizeof(ves));
+
+      Cmd(MPEG_CMD_CHANGE_CONN, 0, 0xFFFF, (MPEG_CLA_OFF << 8) | MPEG_NOCHG8, 0);
+      expect_eq("no clear keeps the video buffer", MPEG_GetESFill(true), sizeof(ves));
+
+      Cmd(MPEG_CMD_CHANGE_CONN, 0, 0xFFFF, (MPEG_CLA_OFF << 8) | MPEG_CLV_VBV, 0);
+      expect_eq("a clear empties it", MPEG_GetESFill(true), 0);
+   }
+
    /* --- 16i. Decoded audio in the ring ---------------------------- */
    printf("[audio ring]\n");
    {

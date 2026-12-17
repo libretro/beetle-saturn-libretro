@@ -1571,9 +1571,12 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
          /* MPEG_CLV_VBV defers the clear to the next I or P picture.
             Nothing here tracks a pending clear across pictures, so it
             is treated as immediate; the difference is a frame of stale
-            data at a switch point. */
-         FIFO_Clear(&VFIFO);
-         VideoStatus |= MPEG_STV_BEMPTY;
+            data at a switch point.  CDC_PARA_NOCHG clears nothing. */
+         if(clr_v != MPEG_NOCHG8)
+         {
+            FIFO_Clear(&VFIFO);
+            VideoStatus |= MPEG_STV_BEMPTY;
+         }
 
          if(clr_v == MPEG_CLV_FRM)
          {
