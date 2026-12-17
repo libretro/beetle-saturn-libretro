@@ -9,8 +9,12 @@
      cc -std=gnu89 -Wall -Wextra -Wdeclaration-after-statement -g \
         -I. -Imednafen -Imednafen/include -Ilibretro-common/include \
         -D__LIBRETRO__ \
-        tools/mpeg_cmd_test.c mednafen/ss/mpeg.c -o /tmp/mpeg_cmd_test
-     /tmp/mpeg_cmd_test
+        tools/mpeg_cmd_test.c mednafen/ss/mpeg.c \
+        libretro-common/formats/mp3/rmp3.c \
+        libretro-common/formats/mpeg1/rmpeg1_ps.c \
+        libretro-common/formats/mpeg1/rmpeg1_video.c \
+        -lm -o mpeg_cmd_test
+     ./mpeg_cmd_test
 
    The end-to-end decode section is skipped unless MPEG_TEST_STREAM
    points at a Video CD elementary file. Generate one with:
@@ -2037,6 +2041,112 @@ int main(void)
       Cmd(MPEG_CMD_INIT, 0, 0x0000, 0, 0);
       MPEG_Update(frame_ntsc);
       expect_eq("no MPCM at an interval once the card is off",
+                MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPCM, 0);
+   }
+
+   /* --- 16f. A stopped part switched to the next connection -------- */
+   printf("[switch from stopped]\n");
+   {
+      /* A stopped part switched onto a registered connection prepares
+         as a newly connected one does: two sectors end preparation 1,
+         whatever the part counted before it stopped.  The clear mode
+         is the one that leaves the frame buffers alone. */
+      static uint8_t es[2324];
+
+      MPEG_Reset(true);
+      Cmd(MPEG_CMD_SET_CONNECTION, MPEG_CMOD_DEL, (MPEG_LAY_ES << 8) | 0x01,
+          MPEG_CMOD_DEL, (MPEG_LAY_ES << 8) | 0x07);
+      MPEG_FeedSector(es, sizeof(es), 0x00, 0x07);
+      MPEG_FeedSector(es, sizeof(es), 0x00, 0x07);
+      Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+      expect_eq("two sectors end video preparation 1", Out[0] & 0x07, MPEG_ASTV_PRE2);
+
+      Cmd(MPEG_CMD_CHANGE_CONN, 0,
+          (MPEG_COF_ABT << 8) | MPEG_COF_ABT,
+          (MPEG_CLA_ON << 8) | MPEG_CLV_VBV, 0);
+      Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+      expect_eq("abort stops the video", Out[0] & 0x07, MPEG_ASTV_STOP);
+      expect_eq("abort stops the audio", Out[0] & 0x70, MPEG_ASTA_STOP);
+
+      Cmd(MPEG_CMD_SET_CONNECTION, MPEG_CMOD_DEL, (MPEG_LAY_ES << 8) | 0x02,
+          0x0100 | MPEG_CMOD_DEL, (MPEG_LAY_ES << 8) | 0x08);
+      Cmd(MPEG_CMD_CHANGE_CONN, 0,
+          (MPEG_COF_CHG << 8) | MPEG_COF_CHG,
+          (MPEG_CLA_OFF << 8) | MPEG_CLV_VBV, 0);
+      Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+      expect_eq("the switch prepares the video", Out[0] & 0x07, MPEG_ASTV_PRE1);
+      expect_eq("the switch prepares the audio", Out[0] & 0x70, MPEG_ASTV_PRE1 << 4);
+
+      MPEG_FeedSector(es, sizeof(es), 0x00, 0x08);
+      Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+      expect_eq("one sector leaves the video in preparation 1",
+                Out[0] & 0x07, MPEG_ASTV_PRE1);
+
+      MPEG_FeedSector(es, sizeof(es), 0x00, 0x08);
+      Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+      expect_eq("the second ends video preparation 1",
+                Out[0] & 0x07, MPEG_ASTV_PRE2);
+   }
+
+   /* --- 16g. Audio status of a new connection --------------------- */
+   printf("[new audio connection status]\n");
+   {
+      /* A new audio connection starts on an empty input and says so,
+         whatever the stream before it left in the status.  The stream
+         is Layer II frames with no bits allocated: 160 kbit/s at
+         44.1 kHz, 522 bytes each. */
+      static uint8_t es[4 * 522];
+      unsigned i;
+
+      for(i = 0; i < 4; i++)
+      {
+         es[i * 522 + 0] = 0xFF;
+         es[i * 522 + 1] = 0xFD;
+         es[i * 522 + 2] = 0x90;
+      }
+
+      MPEG_Reset(true);
+      Cmd(MPEG_CMD_SET_CONNECTION, MPEG_CMOD_DEL, (MPEG_LAY_ES << 8) | 0x01,
+          0x0080, 0x0000);
+
+      for(i = 0; i < 6; i++)
+      {
+         MPEG_FeedSector(es, sizeof(es), 0x00, 0x01);
+         MPEG_RunFrame();
+      }
+
+      Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+      expect_true("decoding audio", (Out[2] & MPEG_STA_DEC) != 0);
+      expect_eq  ("decoding: not flagged empty", Out[2] & MPEG_STA_BEMPTY, 0);
+
+      Cmd(MPEG_CMD_CHANGE_CONN, 0, (MPEG_COF_ABT << 8) | 0xFF,
+          (MPEG_CLA_OFF << 8) | 0xFF, 0);
+      Cmd(MPEG_CMD_SET_CONNECTION, MPEG_CMOD_DEL, (MPEG_LAY_ES << 8) | 0x02,
+          0x0080, 0x0000);
+      Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+      expect_eq("the new connection reports an empty input",
+                Out[2] & MPEG_STA_BEMPTY, MPEG_STA_BEMPTY);
+   }
+
+   /* --- 16h. Card on state across a state load -------------------- */
+   printf("[card on after a load]\n");
+   {
+      /* A state that carries no on state loads with the card off,
+         whatever the card was before the load.  The harness's
+         MDFNSS_StateAction() restores nothing, as such a state does. */
+      const int64_t frame_ntsc = ((int64_t)((11289600ULL * 1001) / 30000)) << 32;
+
+      expect_true("MPEG_Init with a ROM", MPEG_Init(TEST_ROM));
+      MPEG_Auth();
+      Cmd(MPEG_CMD_INIT, 0, 0x0001, 0, 0);
+      MPEG_Update(frame_ntsc);
+      expect_eq("on before the load",
+                MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPCM, MPEG_HIRQ_MPCM);
+
+      MPEG_StateAction(NULL, 1, false);
+      (void)MPEG_TakePendingHIRQ();
+      MPEG_Update(frame_ntsc);
+      expect_eq("off after a load that does not say",
                 MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPCM, 0);
    }
 

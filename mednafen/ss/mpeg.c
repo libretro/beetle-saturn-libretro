@@ -1209,6 +1209,7 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
                   new stream's sectors out, and its preparation waits
                   for them. */
                ClearAudioInput();
+               AudioStatus |= MPEG_STA_BEMPTY;
                AState = MPEG_ASTV_PRE1;
                APrepSectors = 0;
                AudioStarted = false;
@@ -1526,9 +1527,18 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
          /* A stopped stream switched onto a registered connection is
             registered again. */
          if(chg_a == MPEG_COF_CHG && Con[0].audbufnum != MPEG_NUL_SEL && AState == MPEG_ASTV_STOP)
+         {
             AState = MPEG_ASTV_PRE1;
+            APrepSectors = 0;
+            AudioStarted = false;
+         }
          if(chg_v == MPEG_COF_CHG && Con[0].vidbufnum != MPEG_NUL_SEL && VState == MPEG_ASTV_STOP)
+         {
             VState = MPEG_ASTV_PRE1;
+            VPrepSectors = 0;
+            VideoStarted = false;
+            SyncWait = 0;
+         }
 
          UpdateActionStatus();
 
@@ -3005,6 +3015,11 @@ void MPEG_StateAction(StateMem *sm, const unsigned load, const bool data_only)
 
       SFEND
    };
+
+   /* A state that does not say the card is on holds a card that is
+      off. */
+   if(load)
+      CardOn = false;
 
    MDFNSS_StateAction(sm, load, data_only, StateRegs, "MPEG", true);
 
