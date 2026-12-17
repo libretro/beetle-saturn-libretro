@@ -1920,7 +1920,7 @@ void MPEG_FeedSector(const uint8_t *data, uint32_t len, uint8_t submode, uint8_t
       elementary stream through a Program Stream parser would find no
       pack headers and discard all of it.
    */
-   if((Con[0].vidlay & MPEG_LAY_MASK) == MPEG_LAY_ES
+   if(for_video && (Con[0].vidlay & MPEG_LAY_MASK) == MPEG_LAY_ES
       && Con[0].vidbufnum != MPEG_NUL_SEL)
    {
       ScanVideoStartCodes(data, len);
@@ -1945,7 +1945,7 @@ void MPEG_FeedSector(const uint8_t *data, uint32_t len, uint8_t submode, uint8_t
       return;
    }
 
-   if((Con[0].audlay & MPEG_LAY_MASK) == MPEG_LAY_ES
+   if(for_audio && (Con[0].audlay & MPEG_LAY_MASK) == MPEG_LAY_ES
       && Con[0].audbufnum != MPEG_NUL_SEL)
    {
       ADropped += FIFO_Write(&AFIFO, data, len);
@@ -1984,7 +1984,7 @@ void MPEG_FeedSector(const uint8_t *data, uint32_t len, uint8_t submode, uint8_t
          switch(pkt.type)
          {
             case RMPEG1_PS_VIDEO:
-               if(StreamSelected(Stm[0].vidstmid, pkt.index, 0xE0))
+               if(for_video && StreamSelected(Stm[0].vidstmid, pkt.index, 0xE0))
                {
                   ScanVideoStartCodes(pkt.data, (uint32_t)pkt.size);
 
@@ -2004,7 +2004,7 @@ void MPEG_FeedSector(const uint8_t *data, uint32_t len, uint8_t submode, uint8_t
                break;
 
             case RMPEG1_PS_AUDIO:
-               if(StreamSelected(Stm[0].audstmid, pkt.index, 0xC0))
+               if(for_audio && StreamSelected(Stm[0].audstmid, pkt.index, 0xC0))
                {
                   ADropped += FIFO_Write(&AFIFO, pkt.data, (uint32_t)pkt.size);
 

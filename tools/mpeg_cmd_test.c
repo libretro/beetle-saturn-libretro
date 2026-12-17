@@ -1899,8 +1899,9 @@ int main(void)
                 Out[0] & 0xFF, MPEG_ASTV_PRE1 | MPEG_ASTA_PRE1);
 
       /* The demuxer keeps going after an end code: the next pack is a
-         new stream. */
+         new stream, for the connection registered after it. */
       MPEG_FeedSector(endcode, sizeof(endcode), 0x00, 0x01);
+      Cmd(MPEG_CMD_SET_CONNECTION, 0x0006, 0x0001, 0x0026, 0x0001);
       fill = MPEG_GetESFill(true);
       MPEG_FeedSector(vpkt, sizeof(vpkt), 0x00, 0x01);
       expect_eq("a pack after the end code is demultiplexed",
@@ -2157,6 +2158,43 @@ int main(void)
       Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
       expect_eq("the new connection reports an empty input",
                 Out[2] & MPEG_STA_BEMPTY, MPEG_STA_BEMPTY);
+   }
+
+   /* --- 16j. Sectors go to the stream of their partition --------- */
+   printf("[partition routing]\n");
+   {
+      /* A sector feeds only the streams connected to the partition it
+         came from, on either layer. */
+      static uint8_t es[2324];
+      static uint8_t ps[8192];
+      size_t len;
+
+      memset(es, 0x5A, sizeof(es));
+
+      MPEG_Reset(true);
+      Cmd(MPEG_CMD_SET_CONNECTION, MPEG_CMOD_DEL, (MPEG_LAY_ES << 8) | 0x01,
+          MPEG_CMOD_DEL, (MPEG_LAY_ES << 8) | 0x07);
+
+      MPEG_FeedSector(es, sizeof(es), 0x00, 0x01);
+      expect_eq("audio partition: into the audio buffer", MPEG_GetESFill(false), sizeof(es));
+      expect_eq("audio partition: nothing into the video buffer", MPEG_GetESFill(true), 0);
+
+      MPEG_FeedSector(es, sizeof(es), 0x00, 0x07);
+      expect_eq("video partition: into the video buffer", MPEG_GetESFill(true), sizeof(es));
+      expect_eq("video partition: nothing more into the audio buffer",
+                MPEG_GetESFill(false), sizeof(es));
+
+      /* A Program Stream on the audio's partition feeds only audio. */
+      MPEG_Reset(true);
+      Cmd(MPEG_CMD_SET_STREAM, 0x0000, 0xFF00, 0x0000, 0xFF00);
+      Cmd(MPEG_CMD_SET_CONNECTION, MPEG_CMOD_DEL, 0x0001,
+          MPEG_CMOD_DEL, (MPEG_LAY_ES << 8) | 0x07);
+
+      len = build_ps(ps, sizeof(ps));
+      MPEG_FeedSector(ps, (uint32_t)len, 0x00, 0x01);
+      expect_eq("system layer: audio demultiplexed", MPEG_GetESFill(false), PS_AUDIO_BYTES);
+      expect_eq("system layer: no video from the audio's partition",
+                MPEG_GetESFill(true), 0);
    }
 
    /* --- 16i. Decoded audio in the ring ---------------------------- */
