@@ -2616,7 +2616,6 @@ static void RunAudio(void)
 
 bool MPEG_RunFrame(void)
 {
-   uint8_t staging[8192];
    rmpeg1_video_frame_t frame;
    bool produced = false;
    bool flushed  = false;
@@ -2654,15 +2653,23 @@ bool MPEG_RunFrame(void)
    if(!VideoTransfers())
       return false;
 
-   /* Push video ES until a picture pops out.  rmpeg1_video holds a
-      window internally and reports a short write when it is full, which
-      is the signal to stop feeding and drain. */
+   /* The decoder reads the video buffer where it lies until a picture
+      comes out, and the buffer gives up what it has read.  The span up
+      to the ring's end is lent as one that ends there: the decoder keeps
+      the unit it ends part way into, to complete from the ring's start. */
    for(;;)
    {
-      uint32_t take;
-      size_t   took;
+      const uint32_t run  = (VFIFO.size - VFIFO.rp < VFIFO.count)
+                          ? VFIFO.size - VFIFO.rp : VFIFO.count;
+      const bool     ends = run < VFIFO.count;
+      size_t         used = 0;
+      int            got  = rmpeg1_video_decode_lent(Video,
+                               run ? VFIFO.data + VFIFO.rp : NULL, run, ends,
+                               &used, &frame);
 
-      if(rmpeg1_video_decode(Video, &frame))
+      FIFO_Drop(&VFIFO, (uint32_t)used);
+
+      if(got)
       {
          /* Freeze holds the displayed picture while decoding
             continues, which is what separates strobe playback from slow
@@ -2703,31 +2710,20 @@ bool MPEG_RunFrame(void)
          break;
       }
 
-      if(!VFIFO.count)
-      {
-         /* Everything up to the sequence end is in the decoder: let it
-            release the picture it holds back, once. */
-         if(SeqEndPending && !flushed)
-         {
-            rmpeg1_video_flush(Video);
-            flushed = true;
-            continue;
-         }
+      /* What follows is at the ring's start. */
+      if(ends && used)
+         continue;
 
-         break;
+      /* The decoder has read all it can of the stream up to the
+         sequence end: let it release the picture it holds back, once. */
+      if(SeqEndPending && !flushed)
+      {
+         rmpeg1_video_flush(Video);
+         flushed = true;
+         continue;
       }
 
-      take = VFIFO.count;
-      if(take > sizeof(staging))
-         take = (uint32_t)sizeof(staging);
-
-      took = rmpeg1_video_write(Video, FIFO_Window(&VFIFO, staging, take), take);
-      FIFO_Drop(&VFIFO, (uint32_t)took);
-
-      /* Window full and no picture ready: the decoder needs a start
-         code it has not seen.  Nothing more to do this call. */
-      if(!took)
-         break;
+      break;
    }
 
    if(flushed)
