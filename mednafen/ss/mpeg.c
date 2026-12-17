@@ -1968,12 +1968,13 @@ void MPEG_FeedSector(const uint8_t *data, uint32_t len, uint8_t submode, uint8_t
       return;
    }
 
-   /* rmpeg1_ps_write() consumes less than len only when its buffer is
-      full, which means packets are waiting; drain and retry rather than
-      losing the tail. */
+   /* The sector is parsed where it lies: a packet whole within it is
+      taken from it, and the demuxer keeps only the unit it ends part
+      way into.  Every packet is drained below, so nothing points into
+      the sector once this returns. */
    while(len)
    {
-      size_t took = rmpeg1_ps_write(Demux, data, len);
+      size_t took = rmpeg1_ps_borrow(Demux, data, len);
 
       data += took;
       len  -= (uint32_t)took;
@@ -2027,9 +2028,8 @@ void MPEG_FeedSector(const uint8_t *data, uint32_t len, uint8_t submode, uint8_t
          }
       }
 
-      /* No forward progress and nothing drained: the packet is larger
-         than the buffer, which rmpeg1_ps_init() already refused to make
-         possible.  Bail rather than spin. */
+      /* Not taken: the demuxer has parsed an end code and waits to be
+         reset. */
       if(!took)
          break;
    }

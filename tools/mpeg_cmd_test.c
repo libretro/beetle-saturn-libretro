@@ -496,6 +496,37 @@ int main(void)
       expect_eq  ("video PTS recovered", (unsigned long)MPEG_GetPTS(true),  PS_VIDEO_PTS);
       expect_eq  ("audio PTS recovered", (unsigned long)MPEG_GetPTS(false), PS_AUDIO_PTS);
 
+      /* The same stream in pieces that cut its packets anywhere, each
+         from a buffer that is overwritten once it has been fed: the
+         card takes everything it wants of a sector before it returns. */
+      {
+         static const unsigned piece[] = { 1, 3, 17, 255, 1000 };
+         unsigned k;
+
+         for(k = 0; k < sizeof(piece) / sizeof(piece[0]); k++)
+         {
+            MPEG_Reset(true);
+            Cmd(MPEG_CMD_SET_STREAM, 0x0000, 0xFF00, 0x0000, 0xFF00);
+
+            for(i = 0; i < len; i += piece[k])
+            {
+               size_t chunk = len - i;
+               if(chunk > piece[k])
+                  chunk = piece[k];
+               memcpy(sec, ps + i, chunk);
+               MPEG_FeedSector(sec, (uint32_t)chunk, 0x00, 0xFF);
+               memset(sec, 0xFF, sizeof(sec));
+            }
+
+            expect_eq("in pieces: video ES demuxed", MPEG_GetESFill(true),  PS_VIDEO_BYTES);
+            expect_eq("in pieces: audio ES demuxed", MPEG_GetESFill(false), PS_AUDIO_BYTES);
+            expect_eq("in pieces: video PTS recovered",
+                      (unsigned long)MPEG_GetPTS(true),  PS_VIDEO_PTS);
+            expect_eq("in pieces: audio PTS recovered",
+                      (unsigned long)MPEG_GetPTS(false), PS_AUDIO_PTS);
+         }
+      }
+
       /* Substream selection must actually filter: ask for video
          stream 3 when the fixture carries stream 0. */
       MPEG_Reset(true);
