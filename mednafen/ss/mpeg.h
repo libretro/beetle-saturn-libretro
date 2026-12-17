@@ -161,9 +161,9 @@ enum
 
 /*
    MPEG interrupt factors, verbatim from SBL 6.01's CDC_MPINT_* in
-   sega_cdc.h.  GET_INTERRUPT returns these masked by SET_INTERRUPT_MASK
-   in CR1's low byte (23..16) and CR2 (15..0), and raises HIRQ_MPST when
-   any unmasked factor is pending.
+   sega_cdc.h.  GET_INTERRUPT returns every one that is set, in CR1's low
+   byte (23..16) and CR2 (15..0), and clears them.  SET_INTERRUPT_MASK
+   selects the factors that raise HIRQ_MPST.
 
    Comments are translated from the Japanese originals.
 */

@@ -162,6 +162,10 @@ static uint32_t CardROMSize;
    0xE2 has read the program out. */
 static uint16_t AuthState;
 
+/* The card is on: INIT with CR2 bit 0 set on an authenticated card turns
+   it on, and INIT without it turns it off. */
+static bool CardOn;
+
 /* MPEG interrupt register.  24 bits wide: CR1's low byte carries bits
    23..16 and CR2 carries bits 15..0.  Bit assignments are SBL 6.01's
    CDC_MPINT_*, mirrored into mpeg.h. */
@@ -702,6 +706,7 @@ void MPEG_Reset(bool powering_up)
    unsigned i;
 
    AuthState    = 0;
+   CardOn       = false;
 
    IntFlags     = 0;
    IntMask      = 0;
@@ -896,18 +901,18 @@ uint16_t MPEG_GetAuth(void)
 
    HIRQ_MPST is what tells the host to go and read GET_INTERRUPT -- SBL
    names it "notification of MPEG interrupt status" -- so it follows the
-   masked pending set, not the raw one.  Without this a title that waits
+   factors the mask selects.  Without this a title that waits
    on a decode-complete interrupt hangs at exactly the point where
    everything else is working, which is why it is raised here rather
    than anywhere convenient.
 */
 static void RaiseInt(uint32_t bits)
 {
-   const uint32_t before = IntFlags & IntMask;
-
    IntFlags |= bits;
 
-   if((IntFlags & IntMask) != before)
+   /* Each time a factor under its mask bit is set, also one the host
+      has not read since it was last set. */
+   if(bits & IntMask)
       PendingHIRQ |= MPEG_HIRQ_MPST;
 }
 
@@ -966,7 +971,9 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
 
       case MPEG_CMD_GET_INTERRUPT:
       {
-         const uint32_t pending = IntFlags & IntMask;
+         /* Every factor set, under the mask or not.  The mask selects
+            only the factors that raise MPST. */
+         const uint32_t pending = IntFlags & 0xFFFFFF;
 
          out[0] = ((uint16_t)base_status << 8) | ((pending >> 16) & 0xFF);
          out[1] = (uint16_t)pending;
@@ -996,6 +1003,8 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
          out[2] = 0;
          out[3] = 0;
 
+         CardOn = AuthState && (cd[1] & 0x0001);
+
          IntFlags    = 0;
          PendingHIRQ = 0;
 
@@ -1020,6 +1029,14 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
 
          VState       = MPEG_ASTV_STOP;
          AState       = MPEG_ASTV_STOP;
+
+         /* Both parts stop with no connection, current or next. */
+         for(which = 0; which < 2; which++)
+         {
+            Con[which].audbufnum = MPEG_NUL_SEL;
+            Con[which].vidbufnum = MPEG_NUL_SEL;
+         }
+
          UpdateActionStatus();
          PictureInfo  = 0;
          AudioStatus  = MPEG_STA_BEMPTY;
@@ -1143,30 +1160,55 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
       break;
 
       case MPEG_CMD_SET_CONNECTION:
+      {
+         /* Bit 7 of a part's mode leaves that part alone. */
+         const bool aud = !(cd[0] & 0x80);
+         const bool vid = !(cd[2] & 0x80);
+
          which = (cd[2] >> 8) ? 1 : 0;
 
-         Con[which].audcon    = cd[0] & 0xFF;
-         Con[which].audlay    = cd[1] >> 8;
-         Con[which].audbufnum = cd[1] & 0xFF;
-         Con[which].vidcon    = cd[2] & 0xFF;
-         Con[which].vidlay    = cd[3] >> 8;
-         Con[which].vidbufnum = cd[3] & 0xFF;
+         if(aud)
+         {
+            Con[which].audcon    = cd[0] & 0xFF;
+            Con[which].audlay    = cd[1] >> 8;
+            Con[which].audbufnum = cd[1] & 0xFF;
+         }
+
+         if(vid)
+         {
+            Con[which].vidcon    = cd[2] & 0xFF;
+            Con[which].vidlay    = cd[3] >> 8;
+            Con[which].vidbufnum = cd[3] & 0xFF;
+         }
 
          /* Registering the current stream starts preparation. */
          if(!which)
          {
+            /* Partition 0xFF cuts the connection, and a cut during
+               preparation stops the part. */
+            if(vid && Con[0].vidbufnum == MPEG_NUL_SEL
+               && (VState == MPEG_ASTV_PRE1 || VState == MPEG_ASTV_PRE2))
+               VState = MPEG_ASTV_STOP;
+            if(aud && Con[0].audbufnum == MPEG_NUL_SEL
+               && (AState == MPEG_ASTV_PRE1 || AState == MPEG_ASTV_PRE2))
+               AState = MPEG_ASTV_STOP;
+
             /* A new stream: its first picture and first audio output
                are reported again (VOSTRT, AOSTRT), which is what the
                Video CD player waits for after a track change. */
-            if(Con[0].vidbufnum != MPEG_NUL_SEL && VState == MPEG_ASTV_STOP)
+            if(vid && Con[0].vidbufnum != MPEG_NUL_SEL && VState == MPEG_ASTV_STOP)
             {
                VState = MPEG_ASTV_PRE1;
                VPrepSectors = 0;
                VideoStarted = false;
                SyncWait = 0;
             }
-            if(Con[0].audbufnum != MPEG_NUL_SEL && AState == MPEG_ASTV_STOP)
+            if(aud && Con[0].audbufnum != MPEG_NUL_SEL && AState == MPEG_ASTV_STOP)
             {
+               /* Input a stopped stream left undecoded would hold the
+                  new stream's sectors out, and its preparation waits
+                  for them. */
+               ClearAudioInput();
                AState = MPEG_ASTV_PRE1;
                APrepSectors = 0;
                AudioStarted = false;
@@ -1176,7 +1218,8 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
 
          MPEGReport(base_status, out);
          *hirq |= MPEG_HIRQ_MPCM;
-         break;
+      }
+      break;
 
       case MPEG_CMD_GET_CONNECTION:
          which = (cd[2] >> 8) ? 1 : 0;
@@ -1700,7 +1743,7 @@ static MDFN_HOT void ScanVideoStartCodes(const uint8_t *data, uint32_t len)
 
 /* A sector reached the decoder for this stream.  Two sectors end
    preparation 1; audio then transfers, video waits in preparation 2 for
-   its start condition, checked in VideoTransfers(). */
+   its start condition, checked in VideoPrepared(). */
 static void StreamFed(bool video)
 {
    uint8_t *st = video ? &VState : &AState;
@@ -1722,9 +1765,11 @@ static void StreamFed(bool video)
    UpdateActionStatus();
 }
 
-/* Whether video may decode.  A stream with no connection is decoded as
-   it comes, which is how sectors fed directly are handled. */
-static bool VideoTransfers(void)
+/* Whether video has started its transfer, which it does from
+   preparation 2 once the STD buffer and 16 KiB more are buffered.  A
+   stream with no connection is decoded as it comes, which is how sectors
+   fed directly are handled. */
+static bool VideoPrepared(void)
 {
    if(VState == MPEG_ASTV_PRE1)
       return false;
@@ -1737,6 +1782,15 @@ static bool VideoTransfers(void)
       VState = MPEG_ASTV_TRNS;
       UpdateActionStatus();
    }
+
+   return true;
+}
+
+/* Whether video may decode. */
+static bool VideoTransfers(void)
+{
+   if(!VideoPrepared())
+      return false;
 
    /* Synchronous playback starts audio with the first picture, so the
       first picture waits for audio to be ready to start with it; a
@@ -2723,6 +2777,16 @@ void MPEG_Update(int64_t clocks)
 
       VCounter = (uint16_t)(VCounter + 1);
 
+      /* The CD block raises MPCM at each interval while the card is on,
+         not only after a command. */
+      if(CardOn)
+         PendingHIRQ |= MPEG_HIRQ_MPCM;
+
+      /* Video in preparation 2 starts its transfer at an interval,
+         whether or not a picture is decoded in it: paused, in slow
+         playback or with host-synced decode too. */
+      VideoPrepared();
+
       /* Host-synced decode: the card waits for OUT_DECSYNC rather than
          decoding on its own VSYNC.  VCounter still advances, since it
          counts display intervals and not pictures. */
@@ -2825,6 +2889,7 @@ void MPEG_StateAction(StateMem *sm, const unsigned load, const bool data_only)
    {
       SFVAR(Present),
       SFVAR(AuthState),
+      SFVAR(CardOn),
 
       SFVAR(IntFlags),
       SFVAR(IntMask),

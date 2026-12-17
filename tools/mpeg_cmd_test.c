@@ -43,23 +43,39 @@ int MDFNSS_StateAction(void *st, int load, int data_only,
    return 1;
 }
 
-/* The harness never opens a real ROM, so these only need to link. */
+/* The harness never opens a real ROM.  MPEG_Init(TEST_ROM) reads a
+   stand-in through these, which is enough for MPEG_Auth() to succeed. */
+static uint8_t TestROM[16];
+static int64_t TestROMPos;
+
+#define TEST_ROM ((RFILE *)(void *)TestROM)
+
 int64_t filestream_seek(RFILE *stream, int64_t offset, int seek_position)
 {
-   (void)stream; (void)offset; (void)seek_position;
-   return -1;
+   if(stream != TEST_ROM)
+      return -1;
+
+   TestROMPos = offset;
+   if(seek_position == RETRO_VFS_SEEK_POSITION_END)
+      TestROMPos += (int64_t)sizeof(TestROM);
+
+   return 0;
 }
 
 int64_t filestream_tell(RFILE *stream)
 {
-   (void)stream;
-   return -1;
+   return (stream == TEST_ROM) ? TestROMPos : -1;
 }
 
 int64_t filestream_read(RFILE *stream, void *data, int64_t len)
 {
-   (void)stream; (void)data; (void)len;
-   return -1;
+   if(stream != TEST_ROM || TestROMPos < 0 || TestROMPos + len > (int64_t)sizeof(TestROM))
+      return -1;
+
+   memcpy(data, TestROM + TestROMPos, (size_t)len);
+   TestROMPos += len;
+
+   return len;
 }
 
 /* ---- harness ----------------------------------------------------- */
@@ -288,15 +304,44 @@ int main(void)
 
    /* Bank select lives in CR3's high byte; writing "next" must not
       disturb "current". */
-   Cmd(MPEG_CMD_SET_CONNECTION, 0x0077, 0x8899, 0x01AA, 0xBBCC);
+   Cmd(MPEG_CMD_SET_CONNECTION, 0x0077, 0x8899, 0x012A, 0xBBCC);
    Cmd(MPEG_CMD_GET_CONNECTION, 0, 0, 0x0100, 0);
    expect_eq("next CR1", Out[0], 0x0177);
    expect_eq("next CR2", Out[1], 0x8899);
-   expect_eq("next CR3", Out[2], 0x00AA);
+   expect_eq("next CR3", Out[2], 0x002A);
    expect_eq("next CR4", Out[3], 0xBBCC);
 
    Cmd(MPEG_CMD_GET_CONNECTION, 0, 0, 0x0000, 0);
    expect_eq("current bank undisturbed", Out[1], 0x2233);
+
+   /* Bit 7 of a part's mode leaves that part alone. */
+   Cmd(MPEG_CMD_SET_CONNECTION, 0x0080, 0x1234, 0x0180, 0x5678);
+   Cmd(MPEG_CMD_GET_CONNECTION, 0, 0, 0x0100, 0);
+   expect_eq("no change keeps the next audio", Out[1], 0x8899);
+   expect_eq("no change keeps the next video", Out[3], 0xBBCC);
+
+   /* A part left alone is not started, whatever its connection held
+      when it stopped. */
+   Cmd(MPEG_CMD_INIT, 0, 0, 0, 0);
+   Cmd(MPEG_CMD_SET_CONNECTION, 0x0080, 0x0000, 0x0000, 0x0007);
+   Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+   expect_eq("audio left alone stays stopped", Out[0] & 0x70, MPEG_ASTA_STOP);
+   expect_eq("video connected is prepared",    Out[0] & 0x07, MPEG_ASTV_PRE1);
+
+   /* Cutting the connection during preparation stops the part. */
+   Cmd(MPEG_CMD_SET_CONNECTION, 0x0080, 0x0000, 0x0000, 0x00FF);
+   Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+   expect_eq("a cut in preparation stops the video", Out[0] & 0x07, MPEG_ASTV_STOP);
+
+   /* INIT stops both parts with no connection, current or next. */
+   Cmd(MPEG_CMD_SET_CONNECTION, 0x0000, 0x0001, 0x0000, 0x0002);
+   Cmd(MPEG_CMD_INIT, 0, 0, 0, 0);
+   Cmd(MPEG_CMD_GET_CONNECTION, 0, 0, 0x0000, 0);
+   expect_eq("INIT drops the current audio partition", Out[1] & 0xFF, MPEG_NUL_SEL);
+   expect_eq("INIT drops the current video partition", Out[3] & 0xFF, MPEG_NUL_SEL);
+   Cmd(MPEG_CMD_GET_CONNECTION, 0, 0, 0x0100, 0);
+   expect_eq("INIT drops the next audio partition", Out[1] & 0xFF, MPEG_NUL_SEL);
+   expect_eq("INIT drops the next video partition", Out[3] & 0xFF, MPEG_NUL_SEL);
 
    /* --- 6. Stream round trip -------------------------------------- */
    printf("[stream]\n");
@@ -1590,8 +1635,9 @@ int main(void)
       MPEG_Reset(true);
       Cmd(MPEG_CMD_SET_STREAM, 0x0000, 0xFF00, 0x0000, 0xFF00);
 
-      /* Masked off, nothing may be reported and no HIRQ may be owed --
-         this is the whole point of the mask. */
+      /* Masked off, no HIRQ may be owed.  GET_INTERRUPT still reports
+         the factors and clears them: the mask selects only the factors
+         that raise MPST. */
       Cmd(MPEG_CMD_SET_INT_MASK, 0x0000, 0x0000, 0, 0);
       (void)MPEG_TakePendingHIRQ();
 
@@ -1605,10 +1651,16 @@ int main(void)
          MPEG_FeedSector(ps + i, (uint32_t)chunk, 0x00, 0xFF);
       }
 
-      Cmd(MPEG_CMD_GET_INTERRUPT, 0, 0, 0, 0);
-      expect_eq  ("masked: nothing reported (hi)", Out[0] & 0xFF, 0);
-      expect_eq  ("masked: nothing reported (lo)", Out[1], 0);
       expect_true("masked: no MPST owed", MPEG_TakePendingHIRQ() == 0);
+
+      Cmd(MPEG_CMD_GET_INTERRUPT, 0, 0, 0, 0);
+      pend = ((uint32_t)(Out[0] & 0xFF) << 16) | Out[1];
+      expect_true("masked: video stream ready reported", (pend & MPEG_INT_VSRDY) != 0);
+      expect_true("masked: audio stream ready reported", (pend & MPEG_INT_ASRDY) != 0);
+
+      Cmd(MPEG_CMD_GET_INTERRUPT, 0, 0, 0, 0);
+      expect_eq  ("masked: factors cleared by read (hi)", Out[0] & 0xFF, 0);
+      expect_eq  ("masked: factors cleared by read (lo)", Out[1], 0);
 
       /* Unmask everything and re-feed.  Both stream-ready factors must
          appear, and MPST must be owed to the CD block -- without that
@@ -1645,6 +1697,19 @@ int main(void)
       Cmd(MPEG_CMD_GET_INTERRUPT, 0, 0, 0, 0);
       expect_eq("factors cleared by read (hi)", Out[0] & 0xFF, 0);
       expect_eq("factors cleared by read (lo)", Out[1], 0);
+
+      /* MPST is owed each time a factor under the mask is set, also
+         one the host has not read yet.  A video layer connection
+         raises VTRG for each sector with the trigger bit. */
+      MPEG_Reset(true);
+      Cmd(MPEG_CMD_SET_INT_MASK, 0x0000, MPEG_INT_VTRG, 0, 0);
+      Cmd(MPEG_CMD_SET_CONNECTION, 0x0000, 0x00FF, 0x0000, 0x0100 | 0x0007);
+      MPEG_FeedSector(ps, 64, 0x10, 0x07);
+      expect_true("MPST owed for a trigger",
+                  (MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPST) != 0);
+      MPEG_FeedSector(ps, 64, 0x10, 0x07);
+      expect_true("MPST owed again before the factor is read",
+                  (MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPST) != 0);
 
       /* Sector trigger and EOR submode bits become factors, and only
          for the streams the sector actually carried. */
@@ -1875,6 +1940,104 @@ int main(void)
          expect_true("after INIT, nothing of the old stream",
                      gotn == refn && !memcmp(got, ref, (size_t)refn * 4));
       }
+   }
+
+   /* --- 16c. A new audio connection ------------------------------- */
+   printf("[new audio connection]\n");
+   {
+      /* An audio stream that ends on the EOR bit before its input is
+         decoded leaves that input behind.  A new audio connection starts
+         without it, so its sectors are taken. */
+      static uint8_t es[2324];
+      unsigned i;
+
+      MPEG_Reset(false);
+      Cmd(MPEG_CMD_SET_CONNECTION, MPEG_CMOD_EOR | MPEG_CMOD_DEL,
+          (MPEG_LAY_ES << 8) | 0x01, 0x0000, 0x00FF);
+
+      for(i = 0; i < 7; i++)
+         MPEG_FeedSector(es, sizeof(es), (i == 6) ? 0x01 : 0x00, 0x01);
+
+      Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+      expect_eq("EOR stops the audio", Out[0] & 0x70, MPEG_ASTA_STOP);
+
+      Cmd(MPEG_CMD_SET_CONNECTION, MPEG_CMOD_DEL,
+          (MPEG_LAY_ES << 8) | 0x02, 0x0000, 0x00FF);
+      expect_eq  ("nothing of the stopped stream is left", MPEG_GetESFill(false), 0);
+      expect_true("the new connection takes a sector", MPEG_WantsSector(0x02));
+   }
+
+   /* --- 16d. Video transfer start --------------------------------- */
+   printf("[video transfer start]\n");
+   {
+      /* Video in preparation 2 starts its transfer at an interval once
+         the STD buffer and 16 KiB more are buffered, also when no
+         picture is decoded: paused, and with host-synced decode. */
+      const int64_t frame_ntsc = ((int64_t)((11289600ULL * 1001) / 30000)) << 32;
+      static uint8_t es[2324];
+      unsigned pass, i;
+
+      /* A sequence header with a vbv_buffer_size of 1, 2048 bytes. */
+      es[0] = 0x00; es[1] = 0x00; es[2]  = 0x01; es[3]  = 0xB3;
+      es[4] = 0x16; es[5] = 0x00; es[6]  = 0xF0; es[7]  = 0x14;
+      es[8] = 0xFF; es[9] = 0xFF; es[10] = 0xE0; es[11] = 0x08;
+
+      for(pass = 0; pass < 2; pass++)
+      {
+         MPEG_Reset(true);
+
+         if(pass)
+            Cmd(MPEG_CMD_SET_MODE, 0x00FF, (MPEG_DEC_HOST << 8) | 0x00FF, 0xFF00, 0);
+         else
+            Cmd(MPEG_CMD_SET_DECMETHOD, 0x00FF, MPEG_INTVL_HOLD, 0, MPEG_NOCHG16);
+
+         Cmd(MPEG_CMD_SET_CONNECTION, 0x0000, 0x00FF, 0x0000, 0x0100 | 0x0007);
+
+         /* 2048 + 16384 bytes: eight sectors. */
+         for(i = 0; i < 8; i++)
+            MPEG_FeedSector(es, sizeof(es), 0x00, 0x07);
+
+         Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+         expect_eq("buffered, before an interval: preparation 2",
+                   Out[0] & 0x07, MPEG_ASTV_PRE2);
+
+         MPEG_Update(frame_ntsc);
+         Cmd(MPEG_CMD_GET_STATUS, 0, 0, 0, 0);
+         expect_eq(pass ? "host-synced: transfer at an interval"
+                        : "paused: transfer at an interval",
+                   Out[0] & 0x07, MPEG_ASTV_TRNS);
+      }
+   }
+
+   /* --- 16e. MPCM at each interval -------------------------------- */
+   printf("[interval MPCM]\n");
+   {
+      /* The CD block raises MPCM at each interval while the card is
+         on, which INIT with CR2 bit 0 set does on an authenticated card
+         and INIT without it undoes. */
+      const int64_t frame_ntsc = ((int64_t)((11289600ULL * 1001) / 30000)) << 32;
+
+      expect_true("MPEG_Init with a ROM", MPEG_Init(TEST_ROM));
+      MPEG_Auth();
+      expect_true("authenticated", MPEG_GetAuth() != 0);
+
+      (void)MPEG_TakePendingHIRQ();
+      MPEG_Update(frame_ntsc);
+      expect_eq("no MPCM at an interval before INIT",
+                MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPCM, 0);
+
+      Cmd(MPEG_CMD_INIT, 0, 0x0001, 0, 0);
+      MPEG_Update(frame_ntsc);
+      expect_eq("MPCM at an interval once the card is on",
+                MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPCM, MPEG_HIRQ_MPCM);
+      MPEG_Update(frame_ntsc);
+      expect_eq("MPCM at the next interval",
+                MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPCM, MPEG_HIRQ_MPCM);
+
+      Cmd(MPEG_CMD_INIT, 0, 0x0000, 0, 0);
+      MPEG_Update(frame_ntsc);
+      expect_eq("no MPCM at an interval once the card is off",
+                MPEG_TakePendingHIRQ() & MPEG_HIRQ_MPCM, 0);
    }
 
    /* --- 17. Double init must not leak ----------------------------- */
