@@ -385,32 +385,30 @@ static uint32_t FrameRateDen = 1001;
 /*
    Decoded picture.
 
-   The VDP2 render thread draws the card's picture straight out of these
-   planes; nothing copies them for it.  RGB555 and luma are each double
-   buffered: MPEG_LatchFrame(), called by VDP2 at the start of a frame,
-   marks the front plane as the one being drawn, and the emulation
-   thread only ever writes the other one, then makes it the front.  Both
-   the latch and every write happen on the emulation thread, so the
-   indices need no atomics; the render thread only ever sees the latched
-   plane, and only after VDP2REND_EndFrame has waited for the previous
-   frame's lines.  A second decode within one VDP2 frame rewrites the
-   unlatched plane again, which nothing is reading.
-
-   The two are flipped independently because SET_FADE on a held picture
-   makes new RGB from the same luma.  The chroma planes are kept at
-   their native 4:2:0 size for that re-gain only; VDP2 never reads them.
+   The VDP2 render thread draws the card's picture straight out of the
+   RGB555 planes and, for the luminance key, the decoder's own luma
+   plane; nothing copies either for it.  RGB555 is double buffered:
+   MPEG_LatchFrame(), called by VDP2 at the start of a frame, marks the
+   front plane as the one being drawn, and the emulation thread only ever
+   writes the other one, then makes it the front.  The decoder keeps the
+   front picture's planes and the latched one's by a hold each, and
+   decodes on into others: the luma VDP2 reads stays as it is, and the
+   front picture's planes are there for a SET_FADE to make new RGB from.
+   Both the latch and every write happen on the emulation thread, so the
+   indices and holds need no atomics; the render thread only ever sees
+   the latched planes, and only after VDP2REND_EndFrame has waited for
+   the previous frame's lines.
 */
 #define MPEG_PIC_PIXELS   (MPEG_MAX_WIDTH * MPEG_MAX_HEIGHT)
-#define MPEG_CHROMA_PITCH (MPEG_MAX_WIDTH / 2)
-#define MPEG_CHROMA_SIZE  (MPEG_CHROMA_PITCH * (MPEG_MAX_HEIGHT / 2))
 
-static uint8_t  *FrameMem;          /* one allocation backs every plane */
+static uint8_t  *FrameMem;          /* one allocation backs both RGB planes */
 static uint16_t *FrameRGB[2];
-static uint8_t  *FrameY[2];
-static uint8_t  *FrameCb;
-static uint8_t  *FrameCr;
 static uint8_t   RGBFront, RGBLatched;
-static uint8_t   YFront, YLatched;
+/* The front and the latched picture as the decoder gave them out, and
+   the holds that keep them there; -1 for none.  The two share a hold
+   while they are the same picture. */
+static rmpeg1_video_frame_t PicFront, PicLatched;
+static int       HoldFront = -1, HoldLatched = -1;
 static bool      FrameItpCH;        /* CDC_MPITP_CH the chroma was converted with */
 static uint32_t  FrameW, FrameH;
 static bool      FrameValid;
@@ -639,7 +637,7 @@ bool MPEG_Init(RFILE *rom_fp)
       goto fail;
 
    Video = rmpeg1_video_init();
-   if(!Video)
+   if(!Video || !rmpeg1_video_set_holds(Video, 2))
       goto fail;
 
    Audio = rmp3_stream_new();
@@ -654,25 +652,16 @@ bool MPEG_Init(RFILE *rom_fp)
 
    /* Allocated once here and never resized: the largest picture fits,
       so nothing is allocated while a movie plays. */
-   FrameMem = (uint8_t*)malloc(2 * MPEG_PIC_PIXELS * sizeof(uint16_t)
-                             + 2 * MPEG_PIC_PIXELS
-                             + 2 * MPEG_CHROMA_SIZE);
+   FrameMem = (uint8_t*)calloc(2 * MPEG_PIC_PIXELS, sizeof(uint16_t));
    if(!FrameMem)
       goto fail;
 
    FrameRGB[0] = (uint16_t*)FrameMem;
    FrameRGB[1] = FrameRGB[0] + MPEG_PIC_PIXELS;
-   FrameY[0]   = (uint8_t*)(FrameRGB[1] + MPEG_PIC_PIXELS);
-   FrameY[1]   = FrameY[0] + MPEG_PIC_PIXELS;
-   FrameCb     = FrameY[1] + MPEG_PIC_PIXELS;
-   FrameCr     = FrameCb + MPEG_CHROMA_SIZE;
-
-   memset(FrameMem, 0, 2 * MPEG_PIC_PIXELS * sizeof(uint16_t) + 2 * MPEG_PIC_PIXELS);
-   memset(FrameCb, 128, 2 * MPEG_CHROMA_SIZE);
 
    /* Nothing is latched yet; writes go to plane 0 first. */
-   RGBFront = YFront = 0;
-   RGBLatched = YLatched = 1;
+   RGBFront   = 0;
+   RGBLatched = 1;
 
    MPEG_Reset(true);
 
@@ -691,7 +680,9 @@ void MPEG_Kill(void)
 
    if(Video)
       rmpeg1_video_free(Video);
-   Video = NULL;
+   Video       = NULL;
+   HoldFront   = -1;
+   HoldLatched = -1;
 
    if(Audio)
       rmp3_stream_free(Audio);
@@ -713,8 +704,6 @@ void MPEG_Kill(void)
       free(FrameMem);
    FrameMem    = NULL;
    FrameRGB[0] = FrameRGB[1] = NULL;
-   FrameY[0]   = FrameY[1]   = NULL;
-   FrameCb     = FrameCr     = NULL;
 
    Present = false;
 }
@@ -2271,50 +2260,39 @@ static void EmitRGB(uint16_t *dst,
 /* The plane the emulation thread may write: whichever one VDP2 has not
    latched. */
 #define RGB_BACK() (RGBLatched ^ 1)
-#define Y_BACK()   (YLatched ^ 1)
 
 /* New RGB for the picture on screen after a SET_FADE change, from the
-   luma and chroma it was decoded with.  The luma plane is not touched,
-   so it stays the front one. */
+   planes it was decoded into, which the decoder keeps for it. */
 static void ApplyGain(void)
 {
    const unsigned back = RGB_BACK();
 
-   EmitRGB(FrameRGB[back], FrameY[YFront], MPEG_MAX_WIDTH,
-           FrameCb, FrameCr, MPEG_CHROMA_PITCH, FrameW, FrameH, FrameItpCH);
+   EmitRGB(FrameRGB[back], PicFront.y, PicFront.y_stride, PicFront.cb,
+           PicFront.cr, PicFront.c_stride, FrameW, FrameH, FrameItpCH);
    RGBFront = (uint8_t)back;
 }
 
 /*
-   A decoded picture becomes the front one.  The decoder's planes are
-   read once: the luma rows and the native-size chroma rows are kept
-   for the luminance key and for a later SET_FADE, and the RGB is made
-   from the decoder's own planes in the same go.
+   A decoded picture becomes the front one: its RGB is made from the
+   decoder's planes, and the decoder keeps those planes, for the
+   luminance key and a later SET_FADE, until a newer picture is the
+   front and VDP2 has let go of it.
 */
 static void ConvertFrame(const rmpeg1_video_frame_t *f)
 {
-   unsigned y;
    unsigned w = f->width;
    unsigned h = f->height;
-   const unsigned yb = Y_BACK();
    const unsigned rb = RGB_BACK();
-   unsigned cw, ch;
 
    if(w > MPEG_MAX_WIDTH)  w = MPEG_MAX_WIDTH;
    if(h > MPEG_MAX_HEIGHT) h = MPEG_MAX_HEIGHT;
 
-   cw = (w + 1) >> 1;
-   ch = (h + 1) >> 1;
-
-   for(y = 0; y < h; y++)
-      memcpy(FrameY[yb] + (size_t)y * MPEG_MAX_WIDTH,
-             f->y + (size_t)y * f->y_stride, w);
-
-   for(y = 0; y < ch; y++)
-   {
-      memcpy(FrameCb + (size_t)y * MPEG_CHROMA_PITCH, f->cb + (size_t)y * f->c_stride, cw);
-      memcpy(FrameCr + (size_t)y * MPEG_CHROMA_PITCH, f->cr + (size_t)y * f->c_stride, cw);
-   }
+   /* With the picture before released unless latched, a hold is free:
+      the front and the latched picture take two at most. */
+   if(HoldFront >= 0 && HoldFront != HoldLatched)
+      rmpeg1_video_release(Video, HoldFront);
+   HoldFront = rmpeg1_video_hold(Video, f);
+   PicFront  = *f;
 
    /* CDC_MPITP_CH is sampled per picture, as before; vertical chroma
       interpolation (CDC_MPITP_CV) is not done yet. */
@@ -2325,7 +2303,6 @@ static void ConvertFrame(const rmpeg1_video_frame_t *f)
 
    FrameW   = w;
    FrameH   = h;
-   YFront   = (uint8_t)yb;
    RGBFront = (uint8_t)rb;
 
    /* The display window follows the decoded picture unless SET_WINDOW
@@ -2884,27 +2861,39 @@ void MPEG_Update(int64_t clocks)
    }
 }
 
-const uint8_t *MPEG_GetFrameLuma(void)
+const uint8_t *MPEG_GetFrameLuma(uint32_t *pitch)
 {
-   return FrameValid ? FrameY[YFront] : NULL;
+   if(pitch)
+      *pitch = FrameValid ? PicFront.y_stride : 0;
+   return FrameValid ? PicFront.y : NULL;
 }
 
-const uint16_t *MPEG_LatchFrame(const uint8_t **luma, uint32_t *width, uint32_t *height)
+const uint16_t *MPEG_LatchFrame(const uint8_t **luma, uint32_t *luma_pitch,
+                                uint32_t *width, uint32_t *height)
 {
+   /* VDP2 lets go of the picture it had; it keeps the front one now, if
+      there is one.  The render thread is idle here. */
+   if(HoldLatched >= 0 && HoldLatched != HoldFront)
+      rmpeg1_video_release(Video, HoldLatched);
+   HoldLatched = -1;
+
    if(!FrameValid || !FrameMem)
    {
-      if(luma)   *luma   = NULL;
-      if(width)  *width  = 0;
-      if(height) *height = 0;
+      if(luma)       *luma       = NULL;
+      if(luma_pitch) *luma_pitch = 0;
+      if(width)      *width      = 0;
+      if(height)     *height     = 0;
       return NULL;
    }
 
-   RGBLatched = RGBFront;
-   YLatched   = YFront;
+   RGBLatched  = RGBFront;
+   HoldLatched = HoldFront;
+   PicLatched  = PicFront;
 
-   if(luma)   *luma   = FrameY[YLatched];
-   if(width)  *width  = FrameW;
-   if(height) *height = FrameH;
+   if(luma)       *luma       = PicLatched.y;
+   if(luma_pitch) *luma_pitch = PicLatched.y_stride;
+   if(width)      *width      = FrameW;
+   if(height)     *height     = FrameH;
 
    return FrameRGB[RGBLatched];
 }

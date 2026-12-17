@@ -2449,6 +2449,7 @@ static struct
    uint32_t fw, fh;
    const uint16_t *frame;
    const uint8_t *luma;
+   uint32_t lpitch;
    MPEG_DisplayState ds;
    bool col_valid;   /* EXBG_Col matches this frame; render thread sets it */
    uint16_t col_w;
@@ -2500,7 +2501,7 @@ static void LatchEXBG(void)
 
    EXBG.ds    = *MPEG_GetDisplayState();
    EXBG.hd    = MPEG_HighDefinition();
-   EXBG.frame = MPEG_LatchFrame(&EXBG.luma, &EXBG.fw, &EXBG.fh);
+   EXBG.frame = MPEG_LatchFrame(&EXBG.luma, &EXBG.lpitch, &EXBG.fw, &EXBG.fh);
    if(!EXBG.frame)
    {
       EXBG.fw = EXBG.fh = 0;
@@ -2548,7 +2549,7 @@ static void DrawEXBG(uint64_t *bgbuf, const unsigned w, const uint32_t pix_base_
    {
       const uint8_t *luma = EXBG.luma;
       const uint16_t *src = fb + (size_t)sy * MPEG_MAX_WIDTH;
-      const uint8_t  *lsrc = luma ? (luma + (size_t)sy * MPEG_MAX_WIDTH) : NULL;
+      const uint8_t  *lsrc = luma ? (luma + (size_t)sy * EXBG.lpitch) : NULL;
       const unsigned trp = ds->trp & MPEG_TRP_MASK;
       const int16_t *col = EXBG_Cols(w, vdp2_hd);
 

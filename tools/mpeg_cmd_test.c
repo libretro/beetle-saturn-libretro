@@ -1398,7 +1398,7 @@ int main(void)
       /* The luma plane must track the decoded picture, since the
          luminance key thresholds on it and cannot recover it from the
          converted RGB. */
-      expect_true("no luma before decode", MPEG_GetFrameLuma() == NULL);
+      expect_true("no luma before decode", MPEG_GetFrameLuma(NULL) == NULL);
 
       if(getenv("MPEG_TEST_STREAM"))
       {
@@ -1421,19 +1421,20 @@ int main(void)
             }
             fclose(fp);
 
-            expect_true("luma available after decode", MPEG_GetFrameLuma() != NULL);
+            expect_true("luma available after decode", MPEG_GetFrameLuma(NULL) != NULL);
             expect_true("frame available", MPEG_GetFrame(&fw, &fh) != NULL);
 
             /* Luma must be real 8-bit video, not a constant. */
             {
-               const uint8_t *l = MPEG_GetFrameLuma();
+               uint32_t pitch = 0;
+               const uint8_t *l = MPEG_GetFrameLuma(&pitch);
                unsigned lo = 255, hi = 0;
                unsigned x, y;
 
                for(y = 0; y < fh; y++)
                   for(x = 0; x < fw; x++)
                   {
-                     const unsigned v = l[y * MPEG_MAX_WIDTH + x];
+                     const unsigned v = l[y * pitch + x];
 
                      if(v < lo) lo = v;
                      if(v > hi) hi = v;
@@ -2431,7 +2432,10 @@ int main(void)
    {
       /* An elementary stream that goes round the video buffer more than
          once: the pictures shown are the stream's, every one and in
-         order, those whose bytes the buffer's end splits too. */
+         order, those whose bytes the buffer's end splits too.  A picture
+         VDP2 latches every fifth stays as it was while the card decodes
+         on, and so does the last one latched through pictures of another
+         size. */
       enum { REPS = 260 };
       static const uint8_t seq_end[4] = { 0x00, 0x00, 0x01, 0xB7 };
       static uint32_t want[REPS * 8 + 8];
@@ -2440,8 +2444,10 @@ int main(void)
       rmpeg1_video_frame_t f;
       const size_t total = REPS * sizeof(VideoES);
       size_t fed = 0, k;
-      unsigned nwant = 0, ngot = 0, bad = 0, idle = 0, i;
+      unsigned nwant = 0, ngot = 0, bad = 0, idle = 0, i, moved = 0;
       bool ended = false;
+      const uint8_t *lat = NULL;
+      uint32_t lat_pitch = 0, lat_w = 0, lat_h = 0, lat_hash = 0;
 
       expect_true("reference decoder", ref != NULL);
 
@@ -2489,14 +2495,22 @@ int main(void)
 
          if(MPEG_RunFrame())
          {
-            uint32_t w = 0, h = 0;
-            const uint8_t *y = MPEG_GetFrameLuma();
+            uint32_t w = 0, h = 0, pitch = 0;
+            const uint8_t *y = MPEG_GetFrameLuma(&pitch);
 
             MPEG_GetFrame(&w, &h);
-            if(!y || luma_hash(y, MPEG_MAX_WIDTH, w, h) != want[ngot])
+            if(!y || luma_hash(y, pitch, w, h) != want[ngot])
                bad++;
             ngot++;
             idle = 0;
+
+            if(lat && luma_hash(lat, lat_pitch, lat_w, lat_h) != lat_hash)
+               moved++;
+            if(!(ngot % 5))
+            {
+               (void)MPEG_LatchFrame(&lat, &lat_pitch, &lat_w, &lat_h);
+               lat_hash = lat ? luma_hash(lat, lat_pitch, lat_w, lat_h) : 0;
+            }
          }
          else
             idle++;
@@ -2505,6 +2519,30 @@ int main(void)
       expect_true("the stream goes round the buffer", total > 256 * 1024);
       expect_eq("every picture shown", ngot, nwant);
       expect_eq("each the stream's picture", bad, 0);
+      expect_eq("the latched picture as it was, decoding on", moved, 0);
+
+      /* The same pictures half as wide make the decoder's planes again. */
+      (void)MPEG_LatchFrame(&lat, &lat_pitch, &lat_w, &lat_h);
+      lat_hash = lat ? luma_hash(lat, lat_pitch, lat_w, lat_h) : 0;
+      expect_true("a picture latched", lat != NULL);
+      MPEG_Reset(true);
+      Cmd(MPEG_CMD_SET_CONNECTION, 0x0080, 0x0000,
+          MPEG_CMOD_DEL, (MPEG_LAY_ES << 8) | 0x07);
+      for(i = 0; i < 40; i++)
+      {
+         memcpy(sec, VideoES, sizeof(VideoES));
+         sec[4] = (uint8_t)(sec[4] >> 1);
+         MPEG_FeedSector(sec, sizeof(VideoES), 0x00, 0x07);
+         (void)MPEG_RunFrame();
+      }
+      {
+         uint32_t w = 0, h = 0;
+         expect_true("pictures of the new size",
+                     MPEG_GetFrame(&w, &h) != NULL && w == lat_w / 2);
+      }
+      expect_true("the latched picture as it was, a size later",
+                  lat && luma_hash(lat, lat_pitch, lat_w, lat_h) == lat_hash);
+      (void)MPEG_LatchFrame(&lat, &lat_pitch, &lat_w, &lat_h);
    }
 
    /* --- 16i. Decoded audio in the ring ---------------------------- */

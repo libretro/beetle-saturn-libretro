@@ -602,24 +602,25 @@ bool MPEG_GetAudioSample(uint16_t *out) MDFN_HOT;
 const uint16_t *MPEG_GetFrame(uint32_t *width, uint32_t *height);
 
 /*
-   Luma plane of the same picture, one byte per pixel at the same stride
-   as MPEG_GetFrame().  Kept alongside the converted RGB because the
-   luminance key in SET_VIDEO_EFFECTS thresholds on luma and can change
-   after a picture has been converted, so recovering it from the RGB
-   would be both lossy and wrong.
+   Luma plane of the same picture, one byte per pixel, *pitch bytes to a
+   line: the decoder's own plane.  Kept alongside the converted RGB
+   because the luminance key in SET_VIDEO_EFFECTS thresholds on luma and
+   can change after a picture has been converted, so recovering it from
+   the RGB would be both lossy and wrong.
 */
-const uint8_t *MPEG_GetFrameLuma(void);
+const uint8_t *MPEG_GetFrameLuma(uint32_t *pitch);
 
 /*
-   The current picture for VDP2 to draw in place, with its luma plane
-   and size; NULL when there is no picture.  Call once per VDP2 frame
-   from the emulation thread, after the previous frame's lines have all
-   been drawn: the planes returned stay untouched until the next call,
-   because the card only writes the planes that are not latched.  No
-   copy is made.
+   The current picture for VDP2 to draw in place, with its luma plane,
+   that plane's pitch and the picture's size; NULL when there is no
+   picture.  Call once per VDP2 frame from the emulation thread, after
+   the previous frame's lines have all been drawn: the planes returned
+   stay untouched, and in memory, until the next call, because the card
+   writes only the RGB plane that is not latched and the decoder keeps
+   the latched picture's planes.  No copy is made.
 */
-const uint16_t *MPEG_LatchFrame(const uint8_t **luma, uint32_t *width,
-                                uint32_t *height);
+const uint16_t *MPEG_LatchFrame(const uint8_t **luma, uint32_t *luma_pitch,
+                                uint32_t *width, uint32_t *height);
 
 /* Display geometry/appearance state, for the VDP2 compositor. */
 typedef struct
