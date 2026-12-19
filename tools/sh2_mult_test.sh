@@ -5,9 +5,10 @@
 #
 # Boots tools/sh2_mult_bios.s in place of the BIOS: both SH-2s run every
 # multiplier instruction and the MACH/MACL/PR moves at different distances
-# from each other, the master through the cache, the slave uncached (so it
-# stops mid-instruction on the bus).  Checks, for FRAMES frames (default
-# 300):
+# from each other, then a load and a store right behind a wait for the
+# multiplier, RTE and a read of the divider right behind its start, the
+# master through the cache, the slave uncached (so it stops mid-instruction
+# on the bus).  Checks, for FRAMES frames (default 300):
 #
 #  - the SH-2 JIT against the interpreter, with the data cache and with
 #    full cache emulation: the machine state every 30 frames, by section,
@@ -23,7 +24,7 @@
 set -e
 FRAMES=${1:-300}
 # master and slave iteration counts after 300 frames, data cache, exact interleave
-EXPECT="0004f75f 00034f93"
+EXPECT="000402af 0002ac74"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 WORK=${TMPDIR:-/tmp}/sh2_mult_test.$$

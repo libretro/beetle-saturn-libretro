@@ -93,13 +93,17 @@ switch(z->Pipe_ID >> 24)
  // that reaches the multiplier ends no earlier than that: the next multiply's, and the one
  // of STS, STS.L, LDS and LDS.L with MACH or MACL, and of CLRMAC.
  // (SH-1/SH-2 Programming Manual, section 7.7, Multiply/Accumulate and Multiplication)
- // MULT_MA_CHECK() is that stage of STS, STS.L, LDS, LDS.L, CLRMAC, MULS.W and MULU.W.  It
- // ends a state after the MA stage ahead of it at the earliest, so two in a row do not share
- // a slot.
+ // MULT_MA_CHECK() is that stage of STS, LDS, CLRMAC, MULS.W and MULU.W, which have no bus
+ // access in it.  It ends a state after the MA stage ahead of it at the earliest, so two in
+ // a row do not share a slot.
  #define MULT_MA_CHECK() { sscpu_timestamp_t t__ = z->timestamp + 1; sscpu_timestamp_t m__ = z->MA_until + 1; if(z->MM_until > m__) m__ = z->MM_until; if(t__ > m__) m__ = t__; z->MA_until = m__; }
- // The slot of one of the two MA stages of a multiply, a state after the MA stage ahead of it
- // at the earliest.  DMULS.L, DMULU.L and MUL.L have no bus access in it.  MAC.L and MAC.W
- // take it ahead of each read.
+ // The same wait for STS.L and LDS.L, whose MA stage is a bus access: the access takes the
+ // stage's state itself (MemRead, MemWrite), so this holds MA_until a state short of the
+ // multiplier's end and the access lands on it.
+ #define MULT_MA_WAIT() { if((z->MM_until - 1) > z->MA_until) z->MA_until = z->MM_until - 1; }
+ // The slot of one of the two MA stages of DMULS.L, DMULU.L and MUL.L, which have no bus
+ // access in it, a state after the MA stage ahead of it at the earliest.  The two MA stages
+ // of MAC.L and MAC.W are reads, which take their slot the same way.
  #define MULT_MA_STAGE() { sscpu_timestamp_t t__ = z->timestamp + 1; sscpu_timestamp_t m__ = z->MA_until + 1; if(t__ > m__) m__ = t__; z->MA_until = m__; }
  //
  //
@@ -933,11 +937,9 @@ switch(z->Pipe_ID >> 24)
 	 z->timestamp++;
 
 	 // Order confirmed.
-	 MULT_MA_STAGE()
 	 MemRead32(z->R[instr_nyb1], opexec_MAC_L_m0);
 	 z->R[instr_nyb1] += 4;
 	 PART_OP_NORMIDIF
-	 MULT_MA_STAGE()
 	 MemRead32(z->R[instr_nyb2], opexec_MAC_L_m1);
 	 z->R[instr_nyb2] += 4;
 
@@ -974,11 +976,9 @@ switch(z->Pipe_ID >> 24)
 	 z->timestamp++;
 
 	 // Order confirmed.
-	 MULT_MA_STAGE()
 	 MemRead16(z->R[instr_nyb1], opexec_MAC_W_m0);
 	 z->R[instr_nyb1] += 2;
 	 PART_OP_NORMIDIF
-	 MULT_MA_STAGE()
 	 MemRead16(z->R[instr_nyb2], opexec_MAC_W_m1);
 	 z->R[instr_nyb2] += 2;
 
@@ -1787,7 +1787,7 @@ switch(z->Pipe_ID >> 24)
 
 	 if(((instr >> 4) & 0x3) < 2)
 	 {
-	  MULT_MA_CHECK()
+	  MULT_MA_WAIT()
 	  goto LDS_L_Read;
 	 }
 
@@ -1984,7 +1984,7 @@ switch(z->Pipe_ID >> 24)
 
 	 if(((instr >> 4) & 0x3) < 2)
 	 {
-	  MULT_MA_CHECK()
+	  MULT_MA_WAIT()
 	  goto STS_L_Write;
 	 }
 

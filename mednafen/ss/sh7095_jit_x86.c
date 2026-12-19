@@ -588,13 +588,15 @@ static int32_t write_table_off(MemSize sz)
 }
 
 /* The interpreter's MemRead hit path for a data read in region 0 with the
- * cache enabled (sh7095.inc, MemRead): alignment ok; MA_until =
- * max(MA_until, timestamp + 1); ATM = A & (0x7FFFF << 10); set =
- * (A >> 4) & 0x3F; the highest way whose tag equals ATM (FindWay's max);
+ * cache enabled (sh7095.inc, MemRead): alignment ok; ATM = A &
+ * (0x7FFFF << 10); set = (A >> 4) & 0x3F; the highest way whose tag
+ * equals ATM (FindWay's max); MA_until = max(MA_until, timestamp) + 1;
  * Cache_LRU[set] = (Cache_LRU[set] & AND[way]) | OR[way]; the value from
  * CacheData[set][way] at the host-endian-adjusted index.  Everything
  * else -- misalignment, other regions, cache off, a miss, the cache
- * bypass hack -- takes the helper.  x86-64 only; A in EAX, result in EAX. */
+ * bypass hack -- takes the helper with MA_until untouched: the helper
+ * takes the MA stage's state itself, and it is taken once an access.
+ * x86-64 only; A in EAX, result in EAX. */
 static void* g_read_stub[3][2];   /* [size][ts pinned in EBP] */
 
 static const uint8_t LRU_AND[4] = { 0x07, 0x19, 0x2A, 0x34 };
@@ -609,10 +611,6 @@ static void emit_mem_read_cached_hit(MemSize sz, x86_label* slow, x86_label* don
  if(sz != MEM_8) { x86_test_ri(g_cg, EAX, (uint32_t)(1u << sz) - 1); x86_jcc(g_cg, X86_CC_NE, slow); }
  x86_mov_rr(g_cg, ECX, EAX); x86_shift_ri(g_cg, X86_SHR, ECX, 29); x86_jcc(g_cg, X86_CC_NE, slow);   /* region 0 only */
  x86_test_mi8(g_cg, EBX, X86_NOIDX, 0, O(CCR), 1); x86_jcc(g_cg, X86_CC_E, slow);                   /* cache off */
- /* MA_until = max(MA_until, ts + 1) */
- ts_load(ECX); x86_alu_ri(g_cg, X86_ADD, ECX, 1);
- x86_mov_rm(g_cg, EDX, M_Z(O(MA_until))); x86_alu_rr(g_cg, X86_CMP, EDX, ECX); x86_cmov(g_cg, X86_CC_L, EDX, ECX);
- x86_mov_mr(g_cg, M_Z(O(MA_until)), EDX);
  /* ATM -> ECX, set -> EDX, tags -> R8 = &CacheTags[set] */
  x86_mov_rr(g_cg, ECX, EAX); x86_alu_ri(g_cg, X86_AND, ECX, (int32_t)(0x7FFFFu << 10));
  x86_mov_rr(g_cg, EDX, EAX); x86_shift_ri(g_cg, X86_SHR, EDX, 4); x86_alu_ri(g_cg, X86_AND, EDX, 0x3F);
@@ -624,6 +622,11 @@ static void emit_mem_read_cached_hit(MemSize sz, x86_label* slow, x86_label* don
  for(w = 3; w >= 0; w--)
  {
   x86_label_bind(g_cg, &way[w]);
+  /* a hit: MA_until = max(MA_until, ts) + 1 (ECX and R8 are free now) */
+  ts_load(ECX); x86_mov_rm(g_cg, X86_R8, M_Z(O(MA_until)));
+  x86_alu_rr(g_cg, X86_CMP, ECX, X86_R8); x86_cmov(g_cg, X86_CC_L, ECX, X86_R8);
+  x86_alu_ri(g_cg, X86_ADD, ECX, 1);
+  x86_mov_mr(g_cg, M_Z(O(MA_until)), ECX);
   /* LRU */
   x86_movzx_rm8(g_cg, ECX, EBX, EDX, 0, O(Cache_LRU));
   x86_alu_ri(g_cg, X86_AND, ECX, LRU_AND[w]); x86_alu_ri(g_cg, X86_OR, ECX, LRU_OR[w]);
@@ -1099,6 +1102,16 @@ static void emit_mult_ma_check(void)
  x86_mov_mr(g_cg, M_Z(O(MA_until)), EAX);
 }
 
+/* MULT_MA_WAIT(): MA_until = max(MA_until, MM_until - 1), ahead of the access that takes the
+ * stage's state.  Clobbers EAX and ECX. */
+static void emit_mult_ma_wait(void)
+{
+ x86_mov_rm(g_cg, EAX, M_Z(O(MA_until)));
+ x86_mov_rm(g_cg, ECX, M_Z(O(MM_until))); x86_alu_ri(g_cg, X86_SUB, ECX, 1);
+ x86_alu_rr(g_cg, X86_CMP, EAX, ECX); x86_cmov(g_cg, X86_CC_L, EAX, ECX);
+ x86_mov_mr(g_cg, M_Z(O(MA_until)), EAX);
+}
+
 /* MULT_MA_STAGE(): MA_until = max(MA_until + 1, timestamp + 1).  Clobbers EAX and ECX. */
 static void emit_mult_ma_stage(void)
 {
@@ -1183,11 +1196,9 @@ static bool compile_sys(uint32_t instr)
      * address), then the multiplier's start; m0 parked in the
      * interpreter's own resume field across the fetch and the second read. */
     ts_add_imm(1);
-    emit_mult_ma_stage();
     x86_mov_rm(g_cg, EAX, M_Z(O_R(m))); emit_mem_read(MEM_32, false); x86_mov_mr(g_cg, M_Z(O(Resume_MAC_L_m0)), EAX);
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(m)), 4);
     g_fetch_emitter();
-    emit_mult_ma_stage();
     x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); emit_mem_read(MEM_32, false);
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(n)), 4);
     {
@@ -1332,11 +1343,9 @@ static bool compile_sys(uint32_t instr)
    {
     /* as MAC.L, with the multiplier busy for 2 states */
     ts_add_imm(1);
-    emit_mult_ma_stage();
     x86_mov_rm(g_cg, EAX, M_Z(O_R(m))); emit_mem_read(MEM_16, false); x86_mov_mr16(g_cg, M_Z(O(Resume_MAC_W_m0)), EAX);
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(m)), 2);
     g_fetch_emitter();
-    emit_mult_ma_stage();
     x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); emit_mem_read(MEM_16, false);
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(n)), 2);
     {
@@ -1368,7 +1377,7 @@ static bool compile_sys(uint32_t instr)
    if((instr & 0xFF) == 0x02 || (instr & 0xFF) == 0x12 || (instr & 0xFF) == 0x22)                                     /* STS.L MACH/MACL/PR,@-Rn */
    {
     /* MACH and MACL: the fetch, the wait for the multiplier, then the write.  PR: the write, then the fetch. */
-    if(sri < 2) { emit_fetch_intdis_in_body(); emit_mult_ma_check(); }
+    if(sri < 2) { emit_fetch_intdis_in_body(); emit_mult_ma_wait(); }
     x86_mov_rm(g_cg, EDX, M_Z(SYSREG_OFF(sri)));
     x86_mov_rm(g_cg, EAX, M_Z(O_R(n))); x86_alu_ri(g_cg, X86_SUB, EAX, 4); x86_mov_mr(g_cg, M_Z(O_R(n)), EAX);
     emit_mem_write(MEM_32);
@@ -1377,7 +1386,7 @@ static bool compile_sys(uint32_t instr)
    if((instr & 0xFF) == 0x06 || (instr & 0xFF) == 0x16 || (instr & 0xFF) == 0x26)                                     /* LDS.L @Rm+,MACH/MACL/PR */
    {
     /* MACH and MACL: the fetch, the wait for the multiplier, then the read.  PR: the read, then the fetch. */
-    if(sri < 2) { emit_fetch_intdis_in_body(); emit_mult_ma_check(); }
+    if(sri < 2) { emit_fetch_intdis_in_body(); emit_mult_ma_wait(); }
     x86_mov_rm(g_cg, EAX, M_Z(O_R(n)));
     x86_alu_mi32(g_cg, X86_ADD, M_Z(O_R(n)), 4);
     emit_mem_read(MEM_32, false);

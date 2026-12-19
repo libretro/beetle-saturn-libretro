@@ -4,7 +4,9 @@
 ! DMULU.L, MULS.W, MULU.W, MAC.L and MAC.W (with SR.S clear and set),
 ! CLRMAC and the STS, LDS, STS.L
 ! and LDS.L forms of MACH, MACL and PR - at different distances from each
-! other and from loads.  The master reads its operands through the cache,
+! other and from loads.  Behind them: a load and a store right behind a wait
+! for the multiplier, RTE and a read of the divider right behind its start.
+! The master reads its operands through the cache,
 ! the slave uncached, so the slave stops mid-instruction on the bus.  Each
 ! CPU adds its results and the free-running counter into two sums in
 ! high work RAM (master at 0x06000100, slave at 0x06000200) and counts its
@@ -150,6 +152,50 @@ loop:
 	lds.l	@r8+,macl
 	sts	macl,r0
 	add	r0,r11
+	! a load and a store right behind a wait for the multiplier, each at both
+	! placements against a 4-byte boundary
+	dmuls.l	r10,r11
+	sts	macl,r0
+	mov.l	@r8,r1
+	add	r1,r10
+	dmuls.l	r10,r11
+	sts	macl,r0
+	mov.l	r0,@-r9
+	dmuls.l	r10,r11
+	sts	macl,r0
+	mov.l	@r9+,r1
+	add	r1,r11
+	dmuls.l	r10,r11
+	sts	macl,r0
+	mov.l	r0,@-r9
+	add	#4,r9
+	! RTE's two stack reads, at both placements
+	mov.l	l_rte1,r0
+	stc	sr,r1
+	mov.l	r1,@-r15
+	mov.l	r0,@-r15
+	rte
+	nop
+rte1:
+	nop
+	mov.l	l_rte2,r0
+	stc	sr,r1
+	mov.l	r1,@-r15
+	mov.l	r0,@-r15
+	rte
+	nop
+rte2:
+	! the divider: the quotient read right behind the divide's start, a load
+	! right behind that
+	mov.l	l_dvsr,r1
+	mov	r11,r0
+	or	#1,r0
+	mov.l	r0,@r1
+	mov.l	r10,@(4,r1)
+	mov.l	@(4,r1),r0
+	mov.l	@r8,r2
+	add	r0,r10
+	add	r2,r11
 	! timing made visible: free-running counter into the sums
 	mov.l	l_frc,r1
 	mov.b	@r1,r0
@@ -179,6 +225,9 @@ l_sdata:	.long	data + 0x20000000
 l_mstk:		.long	0x26000800
 l_sstk:		.long	0x06000C00
 l_frc:		.long	0xFFFFFE12
+l_rte1:		.long	rte1
+l_rte2:		.long	rte2
+l_dvsr:		.long	0xFFFFFF00
 	.align	4
 data:
 	.long	0x12345678, 0x9ABCDEF0, 0x0F1E2D3C, 0x4B5A6978, 0x87968776, 0xFFFF0001, 0x7FFF8000, 0x00010002
