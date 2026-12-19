@@ -5,8 +5,9 @@
 ! CLRMAC and the STS, LDS, STS.L
 ! and LDS.L forms of MACH, MACL and PR - at different distances from each
 ! other and from loads.  Behind them: a load and a store right behind a wait
-! for the multiplier, RTE and a read of the divider right behind its start.
-! The master reads its operands through the cache,
+! for the multiplier, RTE, a read of the divider right behind its start, and
+! the two triplets of a byte load, a compare or test and a conditional
+! branch.  The master reads its operands through the cache,
 ! the slave uncached, so the slave stops mid-instruction on the bus.  Each
 ! CPU adds its results and the free-running counter into two sums in
 ! high work RAM (master at 0x06000100, slave at 0x06000200) and counts its
@@ -196,6 +197,29 @@ rte2:
 	mov.l	@r8,r2
 	add	r0,r10
 	add	r2,r11
+	! a byte load, CMP/EQ or TST on it and a conditional branch, taken and not,
+	! at both placements
+	mov.b	@r8,r0
+	cmp/eq	#0x12,r0
+	bf	tri1
+	add	#1,r11
+tri1:
+	mov.b	@(1,r8),r0
+	tst	#1,r0
+	bt	tri2
+	add	#1,r10
+tri2:
+	nop
+	mov.b	@r8,r0
+	cmp/eq	#0,r0
+	bf	tri3
+	add	#1,r11
+tri3:
+	mov.b	@(3,r8),r0
+	tst	#1,r0
+	bt	tri4
+	add	#1,r10
+tri4:
 	! timing made visible: free-running counter into the sums
 	mov.l	l_frc,r1
 	mov.b	@r1,r0

@@ -56,6 +56,8 @@ switch(z->Pipe_ID >> 24)
  // closed.  alu_set_t_expr reads alu_instr (uint16_t) as the cmp/tst word.
  // The two DoIDIF_INLINE calls model the cmp/tst's and the branch's fetch
  // slots; z->PC interleaves +=2 between them so each fetches the right address.
+ // The cmp/tst's wait for R0 and its T come behind its fetch, as in its own
+ // handler, so the wait overlaps the fetch and the three cost what they do apart.
  // The branch's slot keeps its FUDGEIF kludge wrap.  Total z->PC advance =
  // 2+2 inside macro + 2 post-switch = 6 bytes for 3 folded instructions.
  #define FUSE_LOAD_CMPTST_BRANCH(alu_op_id, br_op_id, alu_set_t_expr, br_cond_expr)	\
@@ -64,10 +66,10 @@ switch(z->Pipe_ID >> 24)
   {											\
    const uint16_t alu_instr = (uint16_t)z->Pipe_ID;						\
    const uint16_t br_instr = (uint16_t)z->Pipe_IF;						\
-   WB_EX_CHECK(0)									\
-   alu_set_t_expr;									\
    z->PC += 2;										\
    { if(EmulateICache) SH7095_DoIDIF_INLINE_C1_I0(z); else SH7095_DoIDIF_INLINE_C0_I0(z); }						\
+   WB_EX_CHECK(0)									\
+   alu_set_t_expr;									\
    z->PC += 2;										\
    if(EmulateICache) { z->UCRead_IF_Kludge = false; }					\
    { if(EmulateICache) SH7095_DoIDIF_INLINE_C1_I0(z); else SH7095_DoIDIF_INLINE_C0_I0(z); }						\
