@@ -5419,10 +5419,11 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
   // Apply window to sprite linebuffer after BG layers have windows applied.
   /* If the line has VDP1's 2x rows, the sprite layer is drawn again from them.
    * The other layers have already used the native sprite window bits. On a 640
-   * or 704 wide line, an 8 bpp framebuffer is doubled only in height. */
+   * or 704 wide line, an 8 bpp framebuffer is doubled only in height. A 16 bpp
+   * framebuffer has 320 or 352 dots there and fills the line at 2x. */
   const bool spr_hires8 = LIB[vdp2_line].vdp1_hires8;
-  const bool spr_up = Upscale && LIB[vdp2_line].vdp1_up_valid && (up_h ? !spr_hires8 : (spr_hires8 && up_v));
-  const unsigned spr_table = up_h ? 0 : 1;
+  const bool spr_up = Upscale && LIB[vdp2_line].vdp1_up_valid && (up_h ? !spr_hires8 : (!spr_hires8 || up_v));
+  const unsigned spr_table = spr_hires8 ? 1 : 0;
   uint16_t (*const up_line)[704] = LIB[vdp2_line].vdp1_up;
   uint16_t win_x[2][2];
 
@@ -5446,7 +5447,9 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
      WinPieces[piece] <<= 1;
    }
 
-   DrawSpriteData[spr_table][(SDCTL >> 8) & 0x1][SPCTL_Low](up_line[!up_v && field && InterlaceMode == IM_DOUBLE], spr_hires8, mix_w);
+   /* In an interlaced picture each field shows its own row, even if the native
+    * fields are the same. */
+   DrawSpriteData[spr_table][(SDCTL >> 8) & 0x1][SPCTL_Low](up_line[!up_v && field], spr_hires8, mix_w);
 
    if(up_v && memcmp(up_line[0], up_line[1], (mix_w >> spr_table) * sizeof(uint16_t)))
     rows = 2;
