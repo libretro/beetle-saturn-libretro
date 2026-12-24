@@ -48,6 +48,7 @@ struct smbc_dirent {
 /* 'dir' is NULL and 'shares' is populated when the handle enumerates the
  * shares exported by the server rather than a directory inside one. */
 typedef struct {
+   int64_t mtime;
    struct smb2_context *ctx;
    struct smb2dir *dir;
    void *slot;          /* the pool slot the listing holds, NULL if private */
@@ -56,11 +57,28 @@ typedef struct {
    unsigned share_index;
    struct smbc_dirent ent;   /* the entry readdir returns; per handle, so
                               * listings on different threads never share it */
+   bool entry_valid;
 } smb_dir_handle;
 
 /* Hands the client new settings: they are copied, strings included,
  * so the caller may change or free @new_cfg once this returns. */
 bool smb_init_cfg(const struct smb_settings *new_cfg);
+
+/* Settings identity for discarding cached browser data, without retaining
+ * credentials. Zero when no settings are published. */
+unsigned smb_settings_generation(void);
+
+#ifdef HAVE_RETROSMB
+/* Borrow a caller-owned scope until restored. Contexts copy the pair,
+ * so userdata must outlive the handles opened within the scope. */
+typedef struct smb_cancel
+{
+   bool (*cancelled)(void *);
+   void *userdata;
+} smb_cancel_t;
+
+smb_cancel_t *smb_cancel_scope(smb_cancel_t *scope);
+#endif
 
 /* What the last connect for a share came to. */
 enum smb_failure
@@ -106,9 +124,21 @@ int64_t retro_vfs_file_seek_smb(libretro_vfs_implementation_file *stream,
 int64_t retro_vfs_file_tell_smb(libretro_vfs_implementation_file *stream);
 int     retro_vfs_file_close_smb(libretro_vfs_implementation_file *stream);
 
+/* Nonblocking discovery. Time is supplied in monotonic microseconds.
+ * Poll returns true when complete; host strings are borrowed until free. */
+struct smb_discovery;
+struct smb_discovery *smb_discovery_new(void);
+bool smb_discovery_poll(struct smb_discovery *d, uint64_t now);
+unsigned smb_discovery_count(const struct smb_discovery *d);
+const char *smb_discovery_host(const struct smb_discovery *d, unsigned i);
+void smb_discovery_free(struct smb_discovery *d);
+
 /* Directory operations */
 smb_dir_handle* retro_vfs_opendir_smb(const char *path, bool include_hidden);
 struct smbc_dirent* retro_vfs_readdir_smb(smb_dir_handle* dh);
+/* Current listing metadata only; no SMB requests. Valid until readdir/close.
+ * Synthetic server/share entries have no modification time. */
+int retro_vfs_dirent_stat_smb(smb_dir_handle *dh, int64_t *size, int64_t *mtime);
 int                 retro_vfs_closedir_smb(smb_dir_handle* dh);
 
 /* Stat */

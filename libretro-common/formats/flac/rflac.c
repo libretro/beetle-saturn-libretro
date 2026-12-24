@@ -21,7 +21,8 @@
  *
  * What it does not implement:
  *
- *  - Ogg-encapsulated FLAC. Only native fLaC streams are accepted.
+ *  - Ogg framing in this decoder. formats/audio_transfer.c implements
+ *    Ogg FLAC and Matroska FLAC playback by feeding native FLAC spans.
  *  - Encoding of any kind.
  *  - Negative LPC coefficient shifts (never emitted by known encoders;
  *    such streams are rejected).
@@ -53,6 +54,7 @@
  * stream) are papered over at the refill and process layers, which is
  * what the span carry above depends on. */
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <retro_inline.h>
@@ -4589,7 +4591,9 @@ static uint32_t rflac__read_and_decode_metadata(rflac_read_proc onRead,
 
                      /* Extract each track index. */
                      for (iIndex = 0; iIndex < indexCount; ++iIndex) {
+#ifndef MSB_FIRST
                         rflac_cuesheet_track_index* pTrackIndex = (rflac_cuesheet_track_index*)pRunningTrackData;
+#endif
 
                         memcpy(pRunningTrackData, pRunningData, RFLAC_CUESHEET_TRACK_INDEX_SIZE_IN_BYTES);
                         pRunningData      += RFLAC_CUESHEET_TRACK_INDEX_SIZE_IN_BYTES;
@@ -5959,8 +5963,13 @@ static uint64_t rflac_read_pcm_frames_s16(rflac* pFlac, uint64_t framesToRead,
             frameCountThisIteration = pFlac->currentFLACFrame.pcmFramesRemaining;
 
          if (channelCount == 2) {
-            const int32_t* pDecodedSamples0 = pFlac->currentFLACFrame.subframes[0].pSamplesS32 + iFirstPCMFrame;
-            const int32_t* pDecodedSamples1 = pFlac->currentFLACFrame.subframes[1].pSamplesS32 + iFirstPCMFrame;
+            const int32_t* pDecodedSamples0 = pFlac->currentFLACFrame.subframes[0].pSamplesS32;
+            const int32_t* pDecodedSamples1 = pFlac->currentFLACFrame.subframes[1].pSamplesS32;
+            /* A 33-bit side channel lives in pWideSamples instead. Its
+             * ordinary pointer is NULL and must not take even a zero
+             * offset; the wide helpers below use the separate storage. */
+            if (pDecodedSamples0) pDecodedSamples0 += iFirstPCMFrame;
+            if (pDecodedSamples1) pDecodedSamples1 += iFirstPCMFrame;
 
             switch (pFlac->currentFLACFrame.header.channelAssignment)
             {
@@ -6826,8 +6835,13 @@ static uint64_t rflac_read_pcm_frames_f32(rflac* pFlac, uint64_t framesToRead,
             frameCountThisIteration = pFlac->currentFLACFrame.pcmFramesRemaining;
 
          if (channelCount == 2) {
-            const int32_t* pDecodedSamples0 = pFlac->currentFLACFrame.subframes[0].pSamplesS32 + iFirstPCMFrame;
-            const int32_t* pDecodedSamples1 = pFlac->currentFLACFrame.subframes[1].pSamplesS32 + iFirstPCMFrame;
+            const int32_t* pDecodedSamples0 = pFlac->currentFLACFrame.subframes[0].pSamplesS32;
+            const int32_t* pDecodedSamples1 = pFlac->currentFLACFrame.subframes[1].pSamplesS32;
+            /* A 33-bit side channel lives in pWideSamples instead. Its
+             * ordinary pointer is NULL and must not take even a zero
+             * offset; the wide helpers below use the separate storage. */
+            if (pDecodedSamples0) pDecodedSamples0 += iFirstPCMFrame;
+            if (pDecodedSamples1) pDecodedSamples1 += iFirstPCMFrame;
 
             switch (pFlac->currentFLACFrame.header.channelAssignment)
             {
@@ -7004,7 +7018,7 @@ struct rflac_ctx
     * trails the struct is not saved, because anything written there
     * belongs to the frame being abandoned. */
    rflac             *saved;
-   size_t             saved_pos;
+   int                retry_frame; /* decoder still matches saved */
    int16_t           *out_s16;
    float             *out_f32;
    size_t             out_frames;
@@ -7322,12 +7336,29 @@ static void rflac__swap_s16(int16_t *p, size_t n)
       p[i] = (int16_t)rflac__swap_endian_uint16((uint16_t)p[i]);
 }
 
+/* Save and restore only the live part of the bit reader's cache.
+ * Lines before nextL2Line are consumed and cannot be read again until
+ * a refill overwrites them. The current L1 word and CRC follow L2.
+ * Stop before the trailing sample storage, even when it is aligned
+ * inside the struct's tail padding. */
+static void rflac__copy_checkpoint(rflac *dst, const rflac *src)
+{
+   size_t start = offsetof(rflac, bs) + offsetof(rflac_bs, cacheL2);
+   size_t next  = start + src->bs.nextL2Line * sizeof(src->bs.cacheL2[0]);
+
+   memcpy(dst, src, start);
+   memcpy((uint8_t*)dst + next, (const uint8_t*)src + next,
+         offsetof(rflac, pExtraData) - next);
+}
+
 int rflac_process(rflac_t *f, size_t *read, size_t *wrote)
 {
    size_t   start_pos;
    size_t   span_len;
    size_t   want;
    size_t   produced;
+   size_t   saved_pos = 0;
+   int      checkpoint;
 
    if (read)
       *read = 0;
@@ -7402,24 +7433,22 @@ int rflac_process(rflac_t *f, size_t *read, size_t *wrote)
    if (want > f->out_frames - f->out_done)
       want = f->out_frames - f->out_done;
 
-   /* Always take a rewind point.  This used to be skipped when the
-    * input held more than the longest frame could be, on the reasoning
-    * that such a span cannot run dry mid-frame - but the bitreader
-    * reads ahead of the frame it is decoding, so it can and does, and
-    * the branch below then read that underrun as the end of the
-    * stream.  What ends a stream is the caller saying so. */
-   /* ...unless the caller has said no more input comes: an underrun
-    * is then the end of the stream, kept rather than rolled back (see
-    * below), so the point would never be used.  A whole file handed
-    * over at once no longer copies the decoder (4 KB and more) before
-    * every frame. */
-   if (!f->eof_in)
+   /* Draining the current frame cannot touch the input: want is
+    * capped at the decoded samples remaining above. Save state only
+    * before decoding a new frame that may need more input. Even a
+    * large span can run short because the bit reader reads ahead. */
+   checkpoint = !f->eof_in && !f->dec->currentFLACFrame.pcmFramesRemaining;
+   if (checkpoint)
    {
       if (!f->saved && !(f->saved = (rflac*)malloc(sizeof(rflac))))
          return RFLAC_PROCESS_ERROR;
-      memcpy(f->saved, f->dec, sizeof(rflac));
-      f->saved_pos = f->src.pos;
+      /* After rollback only the input span changes. The carry starts
+       * at zero, so capture the source position anew on every try. */
+      if (!f->retry_frame)
+         rflac__copy_checkpoint(f->saved, f->dec);
+      saved_pos = f->src.pos;
    }
+   f->retry_frame = 0;
 
    f->src.underrun = 0;
 
@@ -7452,11 +7481,12 @@ int rflac_process(rflac_t *f, size_t *read, size_t *wrote)
        * is taken for - and waiting for the rest of a frame that is
        * already complete loses it. Only the caller knows which case it
        * is, which is what rflac_set_eof states. */
-      if (!f->eof_in)
+      if (checkpoint)
       {
-         memcpy(f->dec, f->saved, sizeof(rflac));
-         if (!rflac__src_hold(&f->src, f->saved_pos))
+         rflac__copy_checkpoint(f->dec, f->saved);
+         if (!rflac__src_hold(&f->src, saved_pos))
             return RFLAC_PROCESS_ERROR;
+         f->retry_frame = 1;
          f->src.pos = 0;
          f->src.data = NULL;
          f->src.size = 0;
@@ -7553,6 +7583,7 @@ void rflac_seek_resumed(rflac_t *f, uint64_t frame)
       return;
 
    /* Everything buffered belongs to wherever the stream used to be. */
+   f->retry_frame   = 0;
    f->src.carry_len = 0;
    f->src.data      = NULL;
    f->src.size      = 0;
@@ -7579,6 +7610,7 @@ void rflac_reset(rflac_t *f)
     * the stream from its start must not find them prepended to it, and
     * the position the decoder reports must not still be the old one. */
    rflac_set_in(f, NULL, 0);
+   f->retry_frame   = 0;
    f->src.carry_len = 0;
    f->src.underrun  = 0;
    f->eof_in        = 0;
@@ -7672,11 +7704,26 @@ static int rflac__src_hold(rflac_push_source *s, size_t from)
 
    if (need > s->carry_cap)
    {
-      if (!(buf = (uint8_t*)realloc(s->carry, need)))
+      /* A header or frame can span many small pushes. Leave room
+       * for the next one without requiring the extra space. */
+      size_t cap = s->carry_cap + s->carry_cap / 2;
+      if (cap < need)
+         cap = need;
+      buf = (uint8_t*)realloc(s->carry, cap);
+      if (!buf && cap > need)
+      {
+         cap = need;
+         buf = (uint8_t*)realloc(s->carry, cap);
+      }
+      if (!buf)
          return 0;
       s->carry     = buf;
-      s->carry_cap = need;
+      s->carry_cap = cap;
    }
+
+   /* On repeated underruns the retained prefix is already in place. */
+   if (!from)
+      done = s->carry_len;
 
    /* The source of the copy may overlap the carry itself, so it is
     * gathered forwards into a position at or below where it started. */

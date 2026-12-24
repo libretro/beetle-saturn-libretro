@@ -298,9 +298,8 @@ struct rchd
    rchd_info_t        info;
    rchd_map_entry_t  *map;
 
-   /* Raw bytes of whatever range is being collected, and how much of it
-    * has arrived. One buffer serves every step because the steps are
-    * strictly sequential. */
+   /* Outstanding bytes may reside in staging, a caller borrow or the
+    * final metadata allocation. Only pending_owned owns staging. */
    uint8_t           *pending;
    /* What the decoder allocated, kept apart from @pending because a
     * borrowed supply points @pending at the caller's memory and this
@@ -322,13 +321,9 @@ struct rchd
    uint32_t           meta_count;
 
    uint64_t           meta_offset;   /* next entry to walk, 0 when done */
-   /* Payload length of the entry being collected, once its header has
-    * been read. Held across calls because the walk asks for the header
-    * and then for the whole entry, and re-deriving it would mean asking
-    * for the header again -- which, keyed as requests are on offset and
-    * length, is a different request that discards the first. */
-   uint32_t           meta_len;
-   int                meta_have_len;
+   /* A borrowed map header expires before the body arrives. */
+   uint8_t            map_header[16];
+   int                meta_body;
    uint64_t           map_offset;
    uint32_t           map_length;
 
@@ -381,8 +376,7 @@ struct rchd
    uint8_t           *cache;
    uint32_t           cached;
 
-   /* One hunk's worth of sector and subchannel data, before the two are
-    * interleaved into the caller's buffer. */
+   /* Only subchannel bytes need storage outside the caller's hunk. */
    uint8_t           *cd_scratch;
 
 #ifdef HAVE_RCHD_FLAC
@@ -421,6 +415,21 @@ struct rchd
    int                await_parent;
 };
 
+/* During open a complete borrow needs no staging allocation, even for
+ * a large map. Until a writable feed, the outstanding range is described
+ * by pending_size and pending_have alone. */
+static int rchd_reserve_input(rchd_t *chd, size_t len)
+{
+   uint8_t *buf = (uint8_t*)malloc(len);
+   if (!buf)
+      return 0;
+   free(chd->pending_owned);
+   chd->pending_owned = buf;
+   chd->pending_cap   = len;
+   chd->pending       = buf;
+   return 1;
+}
+
 /* Asks the caller for a range, and reports whether it has all arrived.
  * A step calls this each time it runs, so a short supply simply costs
  * another round rather than needing the step to be re-entrant. */
@@ -432,16 +441,10 @@ static int rchd_want(rchd_t *chd, uint64_t offset, size_t len, int source,
    {
       if (len == 0)
          return 1;
-      if (len > chd->pending_cap)
-      {
-         uint8_t *buf = (uint8_t*)malloc(len);
-         if (!buf)
-            return -1;
-         free(chd->pending_owned);
-         chd->pending_owned = buf;
-         chd->pending_cap   = len;
-      }
-      chd->pending          = chd->pending_owned;
+      if (len > chd->pending_cap && chd->state == RCHD_OPEN_DONE
+            && !rchd_reserve_input(chd, len))
+         return -1;
+      chd->pending = len <= chd->pending_cap ? chd->pending_owned : NULL;
       chd->pending_borrowed = 0;
       chd->pending_size = len;
       chd->pending_have = 0;
@@ -487,7 +490,7 @@ uint32_t rchd_read_pending(rchd_t *chd, rchd_request_t *out, uint32_t max)
       out[0].source = RCHD_SOURCE_PARENT;
       return 1;
    }
-   if (!chd->pending || chd->pending_have >= chd->pending_size)
+   if (chd->pending_have >= chd->pending_size)
       return 0;
 
    out[0].offset = chd->pending_off + chd->pending_have;
@@ -502,7 +505,7 @@ uint32_t rchd_read_pending(rchd_t *chd, rchd_request_t *out, uint32_t max)
 static int rchd_supply_matches(const rchd_t *chd, uint64_t offset,
       int source)
 {
-   if (!chd->pending || chd->pending_have >= chd->pending_size)
+   if (chd->pending_have >= chd->pending_size)
       return 0;
    if (source != chd->pending_src)
       return 0;
@@ -514,6 +517,38 @@ static int rchd_supply_matches(const rchd_t *chd, uint64_t offset,
 static int rchd_parent_source(const rchd_t *parent)
 {
    return parent->await_parent ? RCHD_SOURCE_PARENT : parent->pending_src;
+}
+
+uint8_t *rchd_feed_buffer(rchd_t *chd, size_t *available)
+{
+   if (!available)
+      return NULL;
+   *available = 0;
+   if (!chd)
+      return NULL;
+   if (chd->await_parent && chd->parent)
+      return rchd_feed_buffer(chd->parent, available);
+   if (chd->pending_have >= chd->pending_size ||
+         (!chd->pending && !rchd_reserve_input(chd, chd->pending_size)))
+      return NULL;
+   *available = chd->pending_size - chd->pending_have;
+   return chd->pending + chd->pending_have;
+}
+
+/* A direct fill only commits the bytes actually read. */
+static int rchd_feed_bytes(rchd_t *chd, const void *data, size_t len)
+{
+   uint8_t *dst;
+   if (!chd->pending && !rchd_reserve_input(chd, chd->pending_size))
+      return RCHD_ERROR_MEM;
+   dst = chd->pending + chd->pending_have;
+   if (len > chd->pending_size - chd->pending_have)
+      len = chd->pending_size - chd->pending_have;
+   if (data != dst)
+      memcpy(dst, data, len);
+   chd->pending_have += len;
+   chd->pending_borrowed = 0;
+   return RCHD_OK;
 }
 
 int rchd_feed_at(rchd_t *chd, uint64_t offset, int source,
@@ -531,13 +566,7 @@ int rchd_feed_at(rchd_t *chd, uint64_t offset, int source,
    if (!rchd_supply_matches(chd, offset, source))
       return RCHD_ERROR_STATE;
 
-   if (len > chd->pending_size - chd->pending_have)
-      len = chd->pending_size - chd->pending_have;
-
-   memcpy(chd->pending + chd->pending_have, data, len);
-   chd->pending_have += len;
-   chd->pending_borrowed = 0;
-   return RCHD_OK;
+   return rchd_feed_bytes(chd, data, len);
 }
 
 int rchd_feed_borrow(rchd_t *chd, uint64_t offset, int source,
@@ -592,15 +621,10 @@ int rchd_feed(rchd_t *chd, const void *data, size_t len)
       return RCHD_ERROR_PARAM;
    if (chd->await_parent && chd->parent)
       return rchd_feed(chd->parent, data, len);
-   if (!chd->pending || chd->pending_have >= chd->pending_size)
+   if (chd->pending_have >= chd->pending_size)
       return RCHD_ERROR_STATE;
 
-   if (len > chd->pending_size - chd->pending_have)
-      len = chd->pending_size - chd->pending_have;
-
-   memcpy(chd->pending + chd->pending_have, data, len);
-   chd->pending_have += len;
-   return RCHD_OK;
+   return rchd_feed_bytes(chd, data, len);
 }
 
 /* -------- header -------- */
@@ -860,11 +884,52 @@ static int rchd_map_v5_raw(rchd_t *chd, const uint8_t *raw)
    return RCHD_OK;
 }
 
+/* CHD v5 checksums the canonical 12-byte entries, not the encoded
+ * stream. Batch them so both directions use bounded scratch while
+ * still giving the CRC implementation contiguous runs. */
+typedef struct rchd_map_crc
+{
+   uint8_t  bytes[32 * 12];
+   unsigned used;
+   uint16_t value;
+} rchd_map_crc_t;
+
+static void rchd_map_crc_add(rchd_map_crc_t *sum, uint8_t code,
+      uint32_t length, uint64_t offset, uint16_t crc)
+{
+   uint8_t *slot = sum->bytes + sum->used;
+   slot[0] = (uint8_t)code;
+   slot[1] = (uint8_t)(length >> 16);
+   slot[2] = (uint8_t)(length >> 8);
+   slot[3] = (uint8_t)length;
+   slot[4] = (uint8_t)(offset >> 40);
+   slot[5] = (uint8_t)(offset >> 32);
+   slot[6] = (uint8_t)(offset >> 24);
+   slot[7] = (uint8_t)(offset >> 16);
+   slot[8] = (uint8_t)(offset >> 8);
+   slot[9] = (uint8_t)offset;
+   slot[10] = (uint8_t)(crc >> 8);
+   slot[11] = (uint8_t)crc;
+   sum->used += 12;
+   if (sum->used == sizeof(sum->bytes))
+   {
+      sum->value = encoding_crc16_ccitt(sum->value, sum->bytes, sum->used);
+      sum->used = 0;
+   }
+}
+
+static uint16_t rchd_map_crc_finish(const rchd_map_crc_t *sum)
+{
+   return sum->used ? encoding_crc16_ccitt(sum->value, sum->bytes, sum->used)
+                    : sum->value;
+}
+
 /* The compressed version 5 map: a tree, then a reference code per hunk,
  * then the fields each code implies, all in one bit stream
  * (FORMAT.md 2.3). */
-static int rchd_map_v5(rchd_t *chd, const uint8_t *raw, size_t raw_len)
+static int rchd_map_v5(rchd_t *chd)
 {
+   const uint8_t *raw = chd->map_header;
    static const uint32_t tree_codes = 16;
    static const uint32_t tree_bits  = 8;
    /* The map tree's decoder plus its hs->lookup: rhuff_dec_t carries its
@@ -876,9 +941,7 @@ static int rchd_map_v5(rchd_t *chd, const uint8_t *raw, size_t raw_len)
       uint16_t    lookup[1 << 8];
    } *hs;
    rhuff_bits_t bits;
-   uint8_t     *codes;
-   uint8_t     *checkbuf;
-   uint32_t     maplength;
+   rchd_map_crc_t sum;
    uint64_t     datastart;
    uint16_t     stored_crc;
    uint32_t     lengthbits;
@@ -892,10 +955,6 @@ static int rchd_map_v5(rchd_t *chd, const uint8_t *raw, size_t raw_len)
    uint32_t     n;
    int          err = RCHD_ERROR_DATA;
 
-   if (raw_len < 16)
-      return RCHD_ERROR_DATA;
-
-   maplength  = rchd_rd32(raw);
    datastart  = rchd_rd_be(raw + 4, 6);
    stored_crc = (uint16_t)rchd_rd16(raw + 10);
    lengthbits = raw[12];
@@ -903,8 +962,6 @@ static int rchd_map_v5(rchd_t *chd, const uint8_t *raw, size_t raw_len)
    parentbits = raw[14];
 
    if (lengthbits > 24 || selfbits > 24 || parentbits > 24)
-      return RCHD_ERROR_DATA;
-   if ((uint64_t)maplength + 16 > raw_len)
       return RCHD_ERROR_DATA;
 
    if (!(hs = (struct rchd_map_huff*)malloc(sizeof(*hs))))
@@ -914,13 +971,10 @@ static int rchd_map_v5(rchd_t *chd, const uint8_t *raw, size_t raw_len)
             RHUFF_LOOKUP_ENTRIES(8)) != RHUFF_OK)
       { free(hs); return RCHD_ERROR_DATA; }
 
-   rhuff_bits_init(&bits, raw + 16, maplength);
+   rhuff_bits_init(&bits, chd->pending, chd->map_length);
 
    if (rhuff_read_tree_rle(&hs->dec, &bits) != RHUFF_OK)
       { free(hs); return RCHD_ERROR_DATA; }
-
-   if (!(codes = (uint8_t*)malloc(chd->info.hunk_count)))
-      { free(hs); return RCHD_ERROR_MEM; }
 
    /* First pass: one code per hunk. Two of the sixteen repeat the
     * previous hunk's code rather than naming their own. */
@@ -930,7 +984,7 @@ static int rchd_map_v5(rchd_t *chd, const uint8_t *raw, size_t raw_len)
 
       if (repeat > 0)
       {
-         codes[n] = (uint8_t)last_code;
+         chd->map[n].type = (uint8_t)last_code;
          repeat--;
          continue;
       }
@@ -939,28 +993,25 @@ static int rchd_map_v5(rchd_t *chd, const uint8_t *raw, size_t raw_len)
 
       if (value == RCHD_V5_RLE_SMALL)
       {
-         codes[n] = (uint8_t)last_code;
+         chd->map[n].type = (uint8_t)last_code;
          repeat   = 2 + rhuff_dec_decode_one(&hs->dec, &bits);
       }
       else if (value == RCHD_V5_RLE_LARGE)
       {
          uint32_t hi = rhuff_dec_decode_one(&hs->dec, &bits);
          uint32_t lo = rhuff_dec_decode_one(&hs->dec, &bits);
-         codes[n] = (uint8_t)last_code;
+         chd->map[n].type = (uint8_t)last_code;
          repeat   = 2 + 16 + (hi << 4) + lo;
       }
       else
       {
          last_code = value;
-         codes[n]  = (uint8_t)value;
+         chd->map[n].type  = (uint8_t)value;
       }
    }
 
-   if (!(checkbuf = (uint8_t*)malloc((size_t)chd->info.hunk_count * 12)))
-   {
-      free(codes);
-      { free(hs); return RCHD_ERROR_MEM; }
-   }
+   sum.used  = 0;
+   sum.value = 0xffff;
 
    /* Second pass: the fields each code implies, continuing the same
     * stream, with a running offset that compressed and stored hunks
@@ -969,11 +1020,10 @@ static int rchd_map_v5(rchd_t *chd, const uint8_t *raw, size_t raw_len)
 
    for (n = 0; n < chd->info.hunk_count; n++)
    {
-      uint32_t code   = codes[n];
+      uint32_t code   = chd->map[n].type;
       uint64_t offset = curoffset;
       uint32_t length = 0;
       uint32_t crc    = 0;
-      uint8_t *slot   = checkbuf + (size_t)n * 12;
 
       switch (code)
       {
@@ -1034,27 +1084,13 @@ static int rchd_map_v5(rchd_t *chd, const uint8_t *raw, size_t raw_len)
       chd->map[n].crc    = crc;
       chd->map[n].type   = (uint8_t)code;
 
-      /* The CRC is taken over a packed form that exists only to be
-       * hashed, so it is assembled here rather than kept. */
-      slot[0] = (uint8_t)code;
-      slot[1] = (uint8_t)(length >> 16);
-      slot[2] = (uint8_t)(length >> 8);
-      slot[3] = (uint8_t)length;
-      slot[4] = (uint8_t)(offset >> 40);
-      slot[5] = (uint8_t)(offset >> 32);
-      slot[6] = (uint8_t)(offset >> 24);
-      slot[7] = (uint8_t)(offset >> 16);
-      slot[8] = (uint8_t)(offset >> 8);
-      slot[9] = (uint8_t)offset;
-      slot[10] = (uint8_t)(crc >> 8);
-      slot[11] = (uint8_t)crc;
+      rchd_map_crc_add(&sum, (uint8_t)code, length, offset, (uint16_t)crc);
    }
 
    if (rhuff_bits_overflow(&bits))
       goto done;
 
-   if (encoding_crc16_ccitt(0xffff, checkbuf,
-            (size_t)chd->info.hunk_count * 12) != stored_crc)
+   if (rchd_map_crc_finish(&sum) != stored_crc)
    {
       err = RCHD_ERROR_CRC;
       goto done;
@@ -1063,8 +1099,6 @@ static int rchd_map_v5(rchd_t *chd, const uint8_t *raw, size_t raw_len)
    err = RCHD_OK;
 
 done:
-   free(checkbuf);
-   free(codes);
    free(hs);
    return err;
 }
@@ -1075,42 +1109,43 @@ done:
  * walking it lazily would turn every track query into a round trip
  * (FORMAT.md 3.1). */
 
-static int rchd_meta_collect(rchd_t *chd)
+/* Reserve the final destination before asking for the payload. Keep
+ * the entry private until the last byte has been supplied. */
+static int rchd_meta_begin(rchd_t *chd)
 {
-   const uint8_t *p   = chd->pending;
-   uint32_t       len = (uint32_t)rchd_rd_be(p + 5, 3);
-   uint8_t       *grown;
-   size_t         base;
+   const uint8_t *p = chd->pending;
+   size_t base = chd->metadata_size;
+   uint32_t len = (uint32_t)rchd_rd_be(p + 5, 3);
+   rchd_metadata_t *m;
+   uint8_t *grown;
 
-   if (chd->meta_count >= RCHD_MAX_META_ENTRIES)
+   if (chd->meta_count >= RCHD_MAX_META_ENTRIES ||
+       (uint64_t)base + len > RCHD_MAX_METADATA ||
+       chd->meta_offset > (uint64_t)-1 - 16 - len)
       return RCHD_ERROR_DATA;
-   if ((uint64_t)chd->metadata_size + len > RCHD_MAX_METADATA)
-      return RCHD_ERROR_DATA;
 
-   base = chd->metadata_size;
-
-   if (!(grown = (uint8_t*)realloc(chd->metadata, base + len)))
+   /* Keep a valid base even for an empty first entry. */
+   if (!(grown = (uint8_t*)realloc(chd->metadata, (base || len) ? base + len : 1)))
       return RCHD_ERROR_MEM;
    chd->metadata = grown;
-   memcpy(chd->metadata + base, p + 16, len);
-   chd->metadata_size = base + len;
+   m = (rchd_metadata_t*)realloc(chd->meta, (chd->meta_count + 1) * sizeof(*m));
+   if (!m)
+      return RCHD_ERROR_MEM;
+   chd->meta = m;
+   m += chd->meta_count;
+   m->tag    = rchd_rd32(p);
+   m->flags  = p[4];
+   m->length = len;
+   m->data   = (const uint8_t*)base;
 
-   {
-      rchd_metadata_t *m = (rchd_metadata_t*)realloc(chd->meta,
-            (chd->meta_count + 1) * sizeof(*m));
-      if (!m)
-         return RCHD_ERROR_MEM;
-      chd->meta = m;
-      m[chd->meta_count].tag    = rchd_rd32(p);
-      m[chd->meta_count].flags  = p[4];
-      m[chd->meta_count].length = len;
-      /* Recorded as an offset and resolved afterwards: the block moves
-       * whenever it grows. */
-      m[chd->meta_count].data   = (const uint8_t*)base;
-      chd->meta_count++;
-   }
-
+   chd->pending = grown + base;
+   chd->pending_borrowed = 0;
+   chd->pending_size = len;
+   chd->pending_have = 0;
+   chd->pending_off = chd->meta_offset + 16;
+   chd->pending_src = RCHD_SOURCE_SELF;
    chd->meta_offset = rchd_rd_be(p + 8, 8);
+   chd->meta_body = 1;
    return RCHD_OK;
 }
 
@@ -1312,6 +1347,7 @@ int rchd_open_step(rchd_t *chd, rchd_request_t *req)
       case RCHD_OPEN_MAP:
       {
          size_t want = rchd_map_raw_bytes(chd);
+         uint64_t offset = chd->map_offset;
 
          if (want == 0)
          {
@@ -1325,15 +1361,18 @@ int rchd_open_step(rchd_t *chd, rchd_request_t *req)
                if (!ready)
                   return RCHD_PENDING;
                chd->map_length = rchd_rd32(chd->pending);
-               if (chd->map_length > RCHD_MAX_MAP_BYTES)
-                  return RCHD_ERROR_DATA;
+               memcpy(chd->map_header, chd->pending, 16);
             }
-            want = chd->map_length + 16;
+            if (!chd->map_length || chd->map_length > RCHD_MAX_MAP_BYTES ||
+                offset > (uint64_t)-1 - 16 - chd->map_length)
+               return RCHD_ERROR_DATA;
+            offset += 16;
+            want = chd->map_length;
          }
          else if (want > RCHD_MAX_MAP_BYTES)
             return RCHD_ERROR_DATA;
 
-         if ((ready = rchd_want(chd, chd->map_offset, want,
+         if ((ready = rchd_want(chd, offset, want,
                      RCHD_SOURCE_SELF, req)) < 0)
             return RCHD_ERROR_MEM;
          if (!ready)
@@ -1361,7 +1400,7 @@ int rchd_open_step(rchd_t *chd, rchd_request_t *req)
          else if (chd->info.compressors[0] == RCHD_CODEC_NONE)
             err = rchd_map_v5_raw(chd, chd->pending);
          else
-            err = rchd_map_v5(chd, chd->pending, want);
+            err = rchd_map_v5(chd);
 
          if (err != RCHD_OK)
             return err;
@@ -1371,31 +1410,31 @@ int rchd_open_step(rchd_t *chd, rchd_request_t *req)
       /* falls through */
 
       case RCHD_OPEN_META:
-         while (chd->meta_offset != 0)
+         while (chd->meta_body || chd->meta_offset != 0)
          {
-            if (!chd->meta_have_len)
+            size_t len;
+            if (!chd->meta_body)
             {
                if ((ready = rchd_want(chd, chd->meta_offset, 16,
                            RCHD_SOURCE_SELF, req)) < 0)
                   return RCHD_ERROR_MEM;
                if (!ready)
                   return RCHD_PENDING;
-
-               chd->meta_len = (uint32_t)rchd_rd_be(chd->pending + 5, 3);
-               if (chd->meta_len > RCHD_MAX_METADATA)
-                  return RCHD_ERROR_DATA;
-               chd->meta_have_len = 1;
+               if ((err = rchd_meta_begin(chd)) != RCHD_OK)
+                  return err;
             }
 
-            if ((ready = rchd_want(chd, chd->meta_offset,
-                        16 + chd->meta_len, RCHD_SOURCE_SELF, req)) < 0)
-               return RCHD_ERROR_MEM;
-            if (!ready)
+            if (rchd_read_pending(chd, req, 1))
                return RCHD_PENDING;
-
-            if ((err = rchd_meta_collect(chd)) != RCHD_OK)
-               return err;
-            chd->meta_have_len = 0;
+            len = chd->pending_size;
+            /* Borrowed input expires at the next request. Direct fills
+             * and ordinary feeds already wrote the retained bytes. */
+            if (chd->pending_borrowed)
+               memcpy(chd->metadata + chd->metadata_size, chd->pending, len);
+            chd->metadata_size += len;
+            chd->meta_count++;
+            chd->meta_body = 0;
+            chd->pending_src = -1;
          }
 
          if (chd->info.version <= 2 && chd->meta_count == 0
@@ -2139,8 +2178,17 @@ static void rchd_cd_rebuild(uint8_t *sec)
       memcpy(sec + 12, header, 4);
 }
 
-/* @tag is the CD codec; the sector stream uses its base compressor and
- * the subchannel stream is always raw DEFLATE whatever the codec. */
+static uint8_t *rchd_cd_subcode(rchd_t *chd)
+{
+   if (!chd->cd_scratch)
+   {
+      size_t frames = chd->info.hunk_bytes / RCHD_CD_FRAME_SIZE;
+      if (frames)
+         chd->cd_scratch = (uint8_t*)malloc(frames * RCHD_CD_SUBCODE_SIZE);
+   }
+   return chd->cd_scratch;
+}
+
 #ifdef HAVE_RCHD_FLAC
 /* cdfl is framed differently from the other CD codecs and simply enough
  * that it does not share their path: no ECC bitmap, no length field,
@@ -2177,28 +2225,18 @@ static int rchd_decompress_cdfl(rchd_t *chd, const uint8_t *src,
    uint32_t       sector_bytes;
    rflac_t       *d;
    size_t         used = 0;
-   uint8_t       *sectors;
    uint8_t       *subcode;
    uint32_t       i;
    int            err;
-   /* Sectors decode straight into their frames of @dst, unless @dst
-    * is on an odd byte, where a sample store would be misaligned and
-    * they decode into the scratch to be copied across. */
-   int            odd = (int)((size_t)dst & 1);
+   size_t         odd = (size_t)dst & 1;
 
    if (!frames || dst_len % RCHD_CD_FRAME_SIZE)
       return RCHD_ERROR_DATA;
 
    sector_bytes = frames * RCHD_CD_SECTOR_SIZE;
 
-   if (!chd->cd_scratch)
-   {
-      chd->cd_scratch = (uint8_t*)malloc(chd->info.hunk_bytes);
-      if (!chd->cd_scratch)
-         return RCHD_ERROR_MEM;
-   }
-   sectors = chd->cd_scratch;
-   subcode = sectors + sector_bytes;
+   if (!(subcode = rchd_cd_subcode(chd)))
+      return RCHD_ERROR_MEM;
 
    if (!(d = rchd_cdfl_decoder(chd, sector_bytes)))
       return RCHD_ERROR_MEM;
@@ -2210,11 +2248,14 @@ static int rchd_decompress_cdfl(rchd_t *chd, const uint8_t *src,
     * them big-endian whatever the host. */
    for (i = 0; i < frames; i++)
    {
-      uint8_t *to = odd ? sectors + (size_t)i * RCHD_CD_SECTOR_SIZE
-                        : dst + (size_t)i * RCHD_CD_FRAME_SIZE;
-      if (rchd_flac_run(d, (int16_t*)(void*)to, RCHD_CD_SECTOR_SIZE / 4,
+      /* The subchannel gap leaves room to align 16-bit stores even
+       * on an odd destination. Slide back before filling that gap. */
+      uint8_t *to = dst + (size_t)i * RCHD_CD_FRAME_SIZE;
+      if (rchd_flac_run(d, (int16_t*)(void*)(to + odd), RCHD_CD_SECTOR_SIZE / 4,
                1, &used) != RCHD_CD_SECTOR_SIZE / 4)
          return RCHD_ERROR_DATA;
+      if (odd)
+         memmove(to, to + 1, RCHD_CD_SECTOR_SIZE);
    }
 
    /* Whatever the FLAC data did not consume is the subchannel. */
@@ -2230,9 +2271,6 @@ static int rchd_decompress_cdfl(rchd_t *chd, const uint8_t *src,
    {
       uint8_t *out = dst + (size_t)i * RCHD_CD_FRAME_SIZE;
 
-      if (odd)
-         memcpy(out, sectors + (size_t)i * RCHD_CD_SECTOR_SIZE,
-               RCHD_CD_SECTOR_SIZE);
       memcpy(out + RCHD_CD_SECTOR_SIZE,
             subcode + (size_t)i * RCHD_CD_SUBCODE_SIZE,
             RCHD_CD_SUBCODE_SIZE);
@@ -2251,7 +2289,6 @@ static int rchd_decompress_cd(rchd_t *chd, uint32_t tag,
    uint32_t base_len;
    uint32_t base_tag;
    uint32_t sub_tag;
-   uint8_t *sectors;
    uint8_t *subcode;
    uint32_t i;
    int      err;
@@ -2285,38 +2322,31 @@ static int rchd_decompress_cd(rchd_t *chd, uint32_t tag,
    sub_tag = (tag == RCHD_CODEC_CD_ZSTD) ? RCHD_CODEC_ZSTD
                                          : RCHD_CODEC_ZLIB;
 
-   /* The two streams decode whole, into one scratch buffer, and are
-    * interleaved into the caller's hunk afterwards. */
-   if (!chd->cd_scratch)
-   {
-      chd->cd_scratch = (uint8_t*)malloc(chd->info.hunk_bytes);
-      if (!chd->cd_scratch)
-         return RCHD_ERROR_MEM;
-   }
-   sectors = chd->cd_scratch;
-   subcode = sectors + (size_t)frames * RCHD_CD_SECTOR_SIZE;
+   if (!(subcode = rchd_cd_subcode(chd)))
+      return RCHD_ERROR_MEM;
 
    err = rchd_decompress(chd, base_tag, src + bitmap + lenbits, base_len,
-         sectors, frames * RCHD_CD_SECTOR_SIZE);
+         dst, frames * RCHD_CD_SECTOR_SIZE);
    if (err != RCHD_OK)
       return err;
 
-   if (frames)
    {
       uint32_t sub_off = bitmap + lenbits + base_len;
-
       err = rchd_decompress(chd, sub_tag, src + sub_off,
             src_len - sub_off, subcode, frames * RCHD_CD_SUBCODE_SIZE);
       if (err != RCHD_OK)
          return err;
    }
 
-   for (i = 0; i < frames; i++)
+   /* Expand backwards: each frame starts at or above its packed
+    * sector, so the move and subcode cannot touch earlier sectors. */
+   for (i = frames; i-- > 0; )
    {
       uint8_t *out = dst + (size_t)i * RCHD_CD_FRAME_SIZE;
 
-      memcpy(out, sectors + (size_t)i * RCHD_CD_SECTOR_SIZE,
-            RCHD_CD_SECTOR_SIZE);
+      if (i)
+         memmove(out, dst + (size_t)i * RCHD_CD_SECTOR_SIZE,
+               RCHD_CD_SECTOR_SIZE);
       memcpy(out + RCHD_CD_SECTOR_SIZE,
             subcode + (size_t)i * RCHD_CD_SUBCODE_SIZE,
             RCHD_CD_SUBCODE_SIZE);
@@ -2611,9 +2641,7 @@ static int rchd_cache_alloc(rchd_t *chd)
    return RCHD_OK;
 }
 
-/* The CD codecs decode a hunk's sectors into a scratch buffer before
- * reassembling frames; an image compressed with any of them gets it at
- * open, and one compressed with CD FLAC gets its decoder too. */
+/* Reserve subchannel storage and the CD FLAC decoder at open. */
 static void rchd_cd_scratch_alloc(rchd_t *chd)
 {
    unsigned i;
@@ -2623,8 +2651,7 @@ static void rchd_cd_scratch_alloc(rchd_t *chd)
       if (     c == RCHD_CODEC_CD_ZLIB || c == RCHD_CODEC_CD_ZSTD
             || c == RCHD_CODEC_CD_LZMA || c == RCHD_CODEC_CD_FLAC)
       {
-         if (!chd->cd_scratch)
-            chd->cd_scratch = (uint8_t*)malloc(chd->info.hunk_bytes);
+         rchd_cd_subcode(chd);
 #ifdef HAVE_RCHD_FLAC
          if (c == RCHD_CODEC_CD_FLAC)
             rchd_cdfl_decoder(chd, (chd->info.hunk_bytes
@@ -3140,6 +3167,11 @@ static int rchd_read_step_bytes(rchd_t *chd, rchd_request_t *req)
          uint8_t *into  = whole ? chd->rd_dst + chd->rd_done : chd->cache;
          e = &chd->map[src_hunk];
 
+         /* The cache names no hunk until this one is built in it: a
+          * decode that fails leaves it half written. */
+         if (!whole)
+            chd->cached = (uint32_t)-1;
+
          /* A parent reference is read from the bound parent rather
           * than from here. Version 5 names the parent's data by unit;
           * versions 3 and 4 by hunk, whatever unit the metadata
@@ -3340,12 +3372,11 @@ struct rchd_writer
 {
    rchd_write_fn sink;
    void         *ctx;
-   uint32_t     *map;           /* one block index per hunk */
+   uint32_t     *map;           /* block index, or stored length for coded maps */
    uint8_t      *pad;           /* zero padding, one hunk */
    /* A coded image: each hunk's map code, stored length and CRC-16,
     * the hunks laid end to end from the header on, map last. */
    uint8_t      *codes;
-   uint32_t     *lengths;
    uint16_t     *crcs;
    uint64_t      logical_bytes;
    uint64_t      data_end;      /* coded: where the next hunk goes */
@@ -3358,21 +3389,42 @@ struct rchd_writer
    uint32_t      next_block;    /* next free block */
 };
 
-/* MSB-first bits into a buffer the caller sized. */
+/* Once every hunk has been written, the zero pad can stage map
+ * bytes. Each byte is assigned in full, including on a finish retry. */
 typedef struct rchd_bitw
 {
-   uint8_t *data;
-   size_t   bit;
+   rchd_writer_t *writer;
+   uint64_t offset;
+   uint64_t bits;
+   unsigned count;
+   size_t used;
 } rchd_bitw_t;
 
-static void rchd_bitw_put(rchd_bitw_t *b, uint32_t v, uint32_t n)
+static int rchd_bitw_flush(rchd_bitw_t *b)
 {
-   while (n--)
+   rchd_writer_t *w = b->writer;
+   if (b->used && !w->sink(w->ctx, b->offset, w->pad, b->used))
+      return 0;
+   b->offset += b->used;
+   b->used = 0;
+   return 1;
+}
+
+/* Append an MSB-first field of up to 32 bits to at most seven
+ * outstanding bits. Only the low count bits of the accumulator matter. */
+static int rchd_bitw_put(rchd_bitw_t *b, uint32_t v, unsigned n)
+{
+   rchd_writer_t *w = b->writer;
+   b->bits = (b->bits << n) | v;
+   b->count += n;
+   while (b->count >= 8)
    {
-      if ((v >> n) & 1)
-         b->data[b->bit >> 3] |= (uint8_t)(0x80 >> (b->bit & 7));
-      b->bit++;
+      b->count -= 8;
+      w->pad[b->used++] = (uint8_t)(b->bits >> b->count);
+      if (b->used == w->hunk_bytes && !rchd_bitw_flush(b))
+         return 0;
    }
+   return 1;
 }
 
 static void rchd_wr32(uint8_t *p, uint32_t v)
@@ -3445,9 +3497,8 @@ rchd_writer_t *rchd_write_new_coded(uint64_t logical_bytes,
       return NULL;
 
    w->codes   = (uint8_t*)calloc(w->hunk_count, 1);
-   w->lengths = (uint32_t*)calloc(w->hunk_count, sizeof(uint32_t));
    w->crcs    = (uint16_t*)calloc(w->hunk_count, sizeof(uint16_t));
-   if (!w->codes || !w->lengths || !w->crcs)
+   if (!w->codes || !w->crcs)
    {
       rchd_write_free(w);
       return NULL;
@@ -3474,7 +3525,7 @@ int rchd_write_hunk_coded(rchd_writer_t *w, uint32_t compressor,
    if (!w->sink(w->ctx, w->data_end, blob, len))
       return RCHD_ERROR_STATE;
    w->codes[w->written]   = (uint8_t)(RCHD_V5_TYPE_0 + compressor);
-   w->lengths[w->written] = len;
+   w->map[w->written]     = len;
    w->crcs[w->written]    = crc;
    w->written++;
    w->data_end           += len;
@@ -3513,7 +3564,7 @@ int rchd_write_hunk(rchd_writer_t *w, const uint8_t *data, uint32_t len)
                   w->pad, w->hunk_bytes - len)))
          return RCHD_ERROR_STATE;
       w->codes[w->written]   = RCHD_V5_NONE;
-      w->lengths[w->written] = w->hunk_bytes;
+      w->map[w->written]     = w->hunk_bytes;
       w->crcs[w->written]    = crc;
       w->written++;
       w->data_end           += w->hunk_bytes;
@@ -3555,58 +3606,32 @@ static int rchd_write_finish_coded(rchd_writer_t *w)
 {
    uint8_t      hdr[RCHD_V5_HEADER_BYTES];
    uint8_t      mh[16];
-   rchd_bitw_t  b;
-   uint8_t     *check;
-   size_t       bytes;
+   rchd_bitw_t  b = {0};
+   rchd_map_crc_t sum;
+   uint64_t     bytes;
+   uint32_t     coded      = 0;
    uint32_t     lengthbits = 1;
    uint32_t     n;
    uint64_t     offset     = RCHD_V5_HEADER_BYTES;
    uint16_t     crc;
-   int          err        = RCHD_ERROR_STATE;
 
+   sum.used  = 0;
+   sum.value = 0xffff;
    for (n = 0; n < w->hunk_count; n++)
-      while (lengthbits < 24 && (w->lengths[n] >> lengthbits))
+   {
+      while (lengthbits < 24 && (w->map[n] >> lengthbits))
          lengthbits++;
-
-   bytes = (16 * 4 + (size_t)w->hunk_count * (4 + 24 + 16) + 7) / 8;
-   b.data = (uint8_t*)calloc(1, bytes);
-   b.bit  = 0;
-   check  = (uint8_t*)malloc((size_t)w->hunk_count * 12);
-   if (!b.data || !check)
-   {
-      free(b.data);
-      free(check);
-      return RCHD_ERROR_MEM;
-   }
-
-   for (n = 0; n < 16; n++)
-      rchd_bitw_put(&b, 4, 4);
-   for (n = 0; n < w->hunk_count; n++)
-      rchd_bitw_put(&b, w->codes[n], 4);
-   for (n = 0; n < w->hunk_count; n++)
-   {
-      uint8_t *slot = check + (size_t)n * 12;
-
       if (w->codes[n] != RCHD_V5_NONE)
-         rchd_bitw_put(&b, w->lengths[n], lengthbits);
-      rchd_bitw_put(&b, w->crcs[n], 16);
-
-      slot[0]  = w->codes[n];
-      slot[1]  = (uint8_t)(w->lengths[n] >> 16);
-      slot[2]  = (uint8_t)(w->lengths[n] >> 8);
-      slot[3]  = (uint8_t)w->lengths[n];
-      slot[4]  = (uint8_t)(offset >> 40);
-      slot[5]  = (uint8_t)(offset >> 32);
-      slot[6]  = (uint8_t)(offset >> 24);
-      slot[7]  = (uint8_t)(offset >> 16);
-      slot[8]  = (uint8_t)(offset >> 8);
-      slot[9]  = (uint8_t)offset;
-      slot[10] = (uint8_t)(w->crcs[n] >> 8);
-      slot[11] = (uint8_t)w->crcs[n];
-      offset  += w->lengths[n];
+         coded++;
+      rchd_map_crc_add(&sum, w->codes[n], w->map[n], offset, w->crcs[n]);
+      offset += w->map[n];
    }
-   crc   = encoding_crc16_ccitt(0xffff, check, (size_t)w->hunk_count * 12);
-   bytes = (b.bit + 7) / 8;
+   crc = rchd_map_crc_finish(&sum);
+   /* Tree, four-bit codes, sixteen-bit CRCs and coded lengths. */
+   bytes = (64 + (uint64_t)w->hunk_count * 20
+         + (uint64_t)coded * lengthbits + 7) / 8;
+   if (bytes > 0xffffffffu)
+      return RCHD_ERROR_DATA;
 
    memset(mh, 0, sizeof(mh));
    rchd_wr32(mh, (uint32_t)bytes);
@@ -3629,20 +3654,34 @@ static int rchd_write_finish_coded(rchd_writer_t *w)
    rchd_wr32(hdr + 56, w->hunk_bytes);
    rchd_wr32(hdr + 60, w->unit_bytes);
 
-   if (     w->sink(w->ctx, w->data_end, mh, sizeof(mh))
-         && w->sink(w->ctx, w->data_end + sizeof(mh), b.data, bytes)
-         && w->sink(w->ctx, 0, hdr, sizeof(hdr)))
-      err = RCHD_OK;
-
-   free(b.data);
-   free(check);
-   return err;
+   if (!w->sink(w->ctx, w->data_end, mh, sizeof(mh)))
+      return RCHD_ERROR_STATE;
+   b.writer = w;
+   b.offset = w->data_end + sizeof(mh);
+   for (n = 0; n < 16; n++)
+      if (!rchd_bitw_put(&b, 4, 4))
+         return RCHD_ERROR_STATE;
+   for (n = 0; n < w->hunk_count; n++)
+      if (!rchd_bitw_put(&b, w->codes[n], 4))
+         return RCHD_ERROR_STATE;
+   for (n = 0; n < w->hunk_count; n++)
+   {
+      if (w->codes[n] != RCHD_V5_NONE && !rchd_bitw_put(&b, w->map[n], lengthbits))
+         return RCHD_ERROR_STATE;
+      if (!rchd_bitw_put(&b, w->crcs[n], 16))
+         return RCHD_ERROR_STATE;
+   }
+   if (b.count && !rchd_bitw_put(&b, 0, 8 - b.count))
+      return RCHD_ERROR_STATE;
+   if (!rchd_bitw_flush(&b) || !w->sink(w->ctx, 0, hdr, sizeof(hdr)))
+      return RCHD_ERROR_STATE;
+   return RCHD_OK;
 }
 
 int rchd_write_finish(rchd_writer_t *w)
 {
    uint8_t  hdr[RCHD_V5_HEADER_BYTES];
-   uint8_t  entry[4];
+   rchd_bitw_t b = {0};
    uint32_t n;
 
    if (!w)
@@ -3669,14 +3708,12 @@ int rchd_write_finish(rchd_writer_t *w)
    if (!w->sink(w->ctx, 0, hdr, sizeof(hdr)))
       return RCHD_ERROR_STATE;
 
+   b.writer = w;
+   b.offset = RCHD_V5_HEADER_BYTES;
    for (n = 0; n < w->hunk_count; n++)
-   {
-      rchd_wr32(entry, w->map[n]);
-      if (!w->sink(w->ctx, RCHD_V5_HEADER_BYTES + (uint64_t)n * 4, entry, 4))
+      if (!rchd_bitw_put(&b, w->map[n], 32))
          return RCHD_ERROR_STATE;
-   }
-
-   return RCHD_OK;
+   return rchd_bitw_flush(&b) ? RCHD_OK : RCHD_ERROR_STATE;
 }
 
 void rchd_write_free(rchd_writer_t *w)
@@ -3686,7 +3723,6 @@ void rchd_write_free(rchd_writer_t *w)
    free(w->map);
    free(w->pad);
    free(w->codes);
-   free(w->lengths);
    free(w->crcs);
    free(w);
 }

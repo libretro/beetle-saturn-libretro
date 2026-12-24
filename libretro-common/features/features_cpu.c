@@ -41,15 +41,20 @@
  * build, where glibc hides it, sees the same one. */
 extern long syscall(long number, ...);
 #endif
-#if defined(__linux__) && (defined(__arm__) || defined(__aarch64__))
+#if defined(__linux__) && (defined(__arm__) || defined(__aarch64__) || defined(__powerpc__))
 #if defined(HAVE_GETAUXVAL) || \
       (defined(__GLIBC__) && ((__GLIBC__ > 2) || \
        (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 16))) || \
       (defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 18)
+#include <sys/auxv.h>
+#if defined(__powerpc__)
+#include <asm/cputable.h>
+#define CPU_PPC_GETAUXVAL 1
+#else
 #define CPU_ARM_GETAUXVAL 1
 #include <errno.h>
-#include <sys/auxv.h>
 #include <asm/hwcap.h>
+#endif
 #endif
 #endif
 #include <retro_atomic.h>
@@ -609,7 +614,7 @@ static void arm_enable_runfast_mode(void)
 }
 #endif /* CPU_ARM_RUNFAST */
 
-#if defined(__linux__) && !defined(CPU_X86)
+#if defined(__linux__) && !defined(CPU_X86) && !defined(CPU_PPC_GETAUXVAL)
 static unsigned char check_arm_cpu_feature(const char* feature)
 {
    char line[1024];
@@ -1816,6 +1821,9 @@ static uint64_t cpu_features_probe(void)
       if (ymm_state && (flags[2] & (1 << 16)))
          cpu |= RETRO_SIMD_FMA4;
    }
+#elif defined(CPU_PPC_GETAUXVAL)
+   if (getauxval(AT_HWCAP) & PPC_FEATURE_HAS_ALTIVEC)
+      cpu |= RETRO_SIMD_VMX;
 #elif defined(__linux__)
    if (check_arm_cpu_feature("neon"))
    {
@@ -1944,8 +1952,9 @@ void cpu_features_get_model_name(char *s, int len)
    int pos    = 0;
    bool start = false;
 
-   if (!s)
+   if (!s || len <= 0)
       return;
+   s[0]       = '\0';
 
    x86_cpuid(0x80000000, flags.i);
 
@@ -1980,99 +1989,68 @@ end:
    if (pos < len)
       s[pos] = '\0';
 #elif defined(__MACH__)
-   if (!s)
+   if (!s || len <= 0)
       return;
    {
       size_t __len = len;
+      s[0]         = '\0';
       sysctlbyname("machdep.cpu.brand_string", s, &__len, NULL, 0);
    }
 #elif defined(__linux__)
-   if (!s)
+   char line[256];
+   FILE *fp;
+#if defined(WEBOS)
+   struct stat st;
+#endif
+
+   if (!s || len <= 0)
       return;
+   s[0] = '\0';
+
+   if (!(fp = fopen("/proc/cpuinfo", "r")))
+      return;
+
+   while (fgets(line, sizeof(line), fp))
    {
-      char *model_name, line[128];
-      FILE *fp = fopen("/proc/cpuinfo", "r");
-
-      if (!fp)
-         return;
-
-      while (fgets(line, sizeof(line), fp))
+      char *model_name;
+      if (strncmp(line, "model name", 10))
+         continue;
+      if ((model_name = strstr(line + 10, ": ")))
       {
-         if (strncmp(line, "model name", 10))
-            continue;
-
-         if ((model_name = strstr(line + 10, ": ")))
-         {
-            model_name += 2;
-            strlcpy(s, model_name, len);
-         }
-
-         break;
+         model_name += 2;
+         model_name[strcspn(model_name, "\r\n")] = '\0';
+         strlcpy(s, model_name, len);
       }
-
-      fclose(fp);
+      break;
+   }
+   fclose(fp);
 
 #if defined(WEBOS)
-      struct stat st;
-      if (stat("/usr/bin/lscpu", &st) == 0)
+   /* lscpu knows the core's name where cpuinfo has only the chip's */
+   if (     stat("/usr/bin/lscpu", &st) == 0
+         && (fp = popen("/usr/bin/lscpu", "r")))
+   {
+      while (fgets(line, sizeof(line), fp))
       {
-         FILE *pipe = popen("/usr/bin/lscpu", "r");
-         if (pipe)
+         char *model_name;
+         if (strncmp(line, "Model name:", 11))
+            continue;
+         model_name  = line + 11;
+         model_name += strspn(model_name, " \t");
+         model_name[strcspn(model_name, "\r\n")] = '\0';
+         if (*model_name)
          {
-            char buf[256];
-
-            while (fgets(buf, sizeof(buf), pipe))
-            {
-               if (strncmp(buf, "Model name:", 11) == 0)
-               {
-                  const char *p = strchr(buf, ':');
-                  if (p)
-                  {
-                     size_t len2;
-                     p++; /* skip ':' */
-                     while (*p == ' ' || *p == '\t')
-                        p++;
-                     len2 = strcspn(p, "\r\n");
-
-                     if (len2 > 0)
-                     {
-                        char *tmp = malloc(len2 + 1);
-                        if (tmp)
-                        {
-                           memcpy(tmp, p, len2);
-                           tmp[len2] = '\0';
-
-                           if (s[0] != '\0')
-                           {
-                              size_t oldlen  = strlen(s);
-                              char *combined = (char*)malloc(oldlen + len2 + 4);
-                              if (combined)
-                              {
-                                 memcpy(combined, s, oldlen);
-                                 combined[oldlen]     = ' ';
-                                 combined[oldlen + 1] = '(';
-                                 memcpy(combined + oldlen + 2, tmp, len2);
-                                 combined[oldlen + 2 + len2]     = ')';
-                                 combined[oldlen + 2 + len2 + 1] = '\0';
-
-                                 strlcpy(s, combined, len);
-                                 free(combined);
-                              }
-                           }
-                           else
-                              strlcpy(s, tmp, len);
-                           free(tmp);
-                        }
-                     }
-                  }
-                  break;
-               }
-            }
-            pclose(pipe);
+            size_t _len = strlen(s);
+            if (_len)
+               snprintf(s + _len, len - _len, " (%s)", model_name);
+            else
+               strlcpy(s, model_name, len);
          }
+         break;
       }
-#endif
+      pclose(fp);
    }
+#endif
 #endif
 }
 

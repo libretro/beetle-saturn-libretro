@@ -246,6 +246,13 @@ static INLINE int rthreads_gk_cond_broadcast(gk_cond_t *c)
 #else
 #include <pthread.h>
 #include <time.h>
+#if defined(HAVE_LIBNX) && defined(__aarch64__)
+/* Horizon through an SDK's pthreads (the Switch 2's libounce) rather
+ * than libnx's threads: a new thread starts where the SDK puts it, and
+ * the cores are rthreads' to place, through the kernel. */
+#define RTHREADS_HORIZON_PTHREADS
+#include <retro_horizon.h>
+#endif
 #if (defined(__FreeBSD__) && !defined(__ORBIS__) && !defined(ORBIS)) \
       || defined(__OpenBSD__) || defined(__DragonFly__)
 /* pthread_set_name_np() lives here, not in pthread.h.  The PS4 toolchain
@@ -559,6 +566,9 @@ struct thread_data
 {
    void (*func)(void*);
    void *userdata;
+#ifdef RTHREADS_HORIZON_PTHREADS
+   int core;   /* the core it starts on, picked by its creator; -1 none */
+#endif
 };
 
 #if defined(USE_PSP_THREADS) || defined(USE_VITA_THREADS)
@@ -1003,21 +1013,14 @@ static void ps2_slock_unlock(slock_t *lock)
 }
 #endif
 
-#ifdef USE_SWITCH_THREADS
-/* libnx has no detach: a Thread stays live until threadClose, and a
- * thread cannot close itself, since that unmaps the stack it is
- * running on. Detached threads park here and are reaped by the next
- * create or detach once their handle has signaled, which bounds what
- * lingers to the detached threads that finished since the last such
- * call. */
-static Mutex     switch_reap_lock;
-static sthread_t *switch_reap_list;
-
+#if defined(USE_SWITCH_THREADS) || defined(RTHREADS_HORIZON_PTHREADS)
 static retro_atomic_int_t switch_next_core;
 
 /* A core the process may run on other than the creator's, in turn, so
  * a worker never waits behind the thread that runs the emulator flat
- * out; -2 (the default core) when there is no other. */
+ * out: equal priorities do not time-slice on a Horizon core, so a
+ * worker sharing its creator's would wait for it to block. -2 (the
+ * default core) when there is no other. */
 static int switch_worker_core(void)
 {
    uint64_t mask = 0;
@@ -1042,6 +1045,36 @@ static int switch_worker_core(void)
          return i;
    return -2;
 }
+
+/* Thread @handle onto the cores of @mask the process may run on (all
+ * of them for 0), ideally @ideal if that is one of them, else the
+ * lowest */
+static bool horizon_set_cores(uint32_t handle, int ideal, uint64_t mask)
+{
+   uint64_t allowed = 0;
+   uint32_t rc;
+   RETRO_HORIZON_CORE_MASK(rc, allowed);
+   if (rc || !allowed)
+      return false;
+   mask = mask ? (mask & allowed) : allowed;
+   if (!mask)
+      return false;
+   if (ideal < 0 || ideal > 63 || !((mask >> ideal) & 1))
+      for (ideal = 0; !((mask >> ideal) & 1); ideal++) { }
+   RETRO_HORIZON_SET_CORE_MASK(rc, handle, ideal, mask);
+   return rc == 0;
+}
+#endif
+
+#ifdef USE_SWITCH_THREADS
+/* libnx has no detach: a Thread stays live until threadClose, and a
+ * thread cannot close itself, since that unmaps the stack it is
+ * running on. Detached threads park here and are reaped by the next
+ * create or detach once their handle has signaled, which bounds what
+ * lingers to the detached threads that finished since the last such
+ * call. */
+static Mutex     switch_reap_lock;
+static sthread_t *switch_reap_list;
 
 static void switch_reap(void)
 {
@@ -1144,6 +1177,12 @@ static void *thread_wrap(void *data_)
    struct thread_data *data = (struct thread_data*)data_;
    if (!data)
       return 0;
+#ifdef RTHREADS_HORIZON_PTHREADS
+   /* Ideally on the core its creator picked, free to go to any other
+    * the process may use when that one is busy. */
+   if (data->core >= 0)
+      horizon_set_cores(RETRO_HORIZON_CUR_THREAD, data->core, 0);
+#endif
    data->func(data->userdata);
    free(data);
    return 0;
@@ -1208,6 +1247,9 @@ static sthread_t *sthread_create_ex(void (*thread_func)(void*),
 
    data->func               = thread_func;
    data->userdata           = userdata;
+#ifdef RTHREADS_HORIZON_PTHREADS
+   data->core               = switch_worker_core();
+#endif
 #endif
 
 #if defined(USE_WIN32_THREADS)
@@ -2350,6 +2392,8 @@ bool sthread_set_affinity(sthread_t *thread, uint64_t mask)
 {
 #if defined(USE_WIN32_THREADS)
    return thread && sthread_set_affinity_handle(thread->thread, mask);
+#elif defined(USE_SWITCH_THREADS)
+   return thread && horizon_set_cores(thread->t.handle, -1, mask);
 #elif defined(__ANDROID__)
 #if __ANDROID_API__ >= 21
    return thread && sthread_set_tid_affinity(pthread_gettid_np(thread->id), mask);
@@ -2379,6 +2423,12 @@ bool sthread_set_current_affinity(uint64_t mask)
 {
 #if defined(USE_WIN32_THREADS)
    return sthread_set_affinity_handle(GetCurrentThread(), mask);
+#elif defined(USE_SWITCH_THREADS) || defined(RTHREADS_HORIZON_PTHREADS)
+   {
+      int self;
+      RETRO_HORIZON_CURRENT_CORE(self);
+      return horizon_set_cores(RETRO_HORIZON_CUR_THREAD, self, mask);
+   }
 #elif defined(__ANDROID__)
    return sthread_set_tid_affinity(0, mask);
 #elif defined(__linux__) && !defined(USE_GX_THREADS) && !defined(USE_CTR_THREADS) \
@@ -4015,13 +4065,24 @@ bool scond_wait_timeout(scond_t *cond, slock_t *lock, int64_t timeout_us)
 #endif /* RETRO_DISABLE_HOST_CLOCK */
 
 #ifdef HAVE_THREAD_STORAGE
+sthread_tls_t *sthread_tls_get_key(sthread_tls_once_t *slot)
+{
+   while (retro_atomic_load_acquire_int(&slot->state) != 2)
+   {
+      if (retro_atomic_cas_int(&slot->state, 0, 1))
+      {
+         bool ok = sthread_tls_create(&slot->key);
+         retro_atomic_store_release_int(&slot->state, ok ? 2 : 0);
+         return ok ? &slot->key : NULL;
+      }
+      sthread_yield();
+   }
+   return &slot->key;
+}
+
 bool sthread_tls_create(sthread_tls_t *tls)
 {
-#ifdef USE_WIN32_THREADS
-   return (*tls = TlsAlloc()) != TLS_OUT_OF_INDEXES;
-#else
-   return pthread_key_create((pthread_key_t*)tls, NULL) == 0;
-#endif
+   return sthread_tls_create_with_dtor(tls, NULL);
 }
 
 bool sthread_tls_create_with_dtor(sthread_tls_t *tls,
@@ -4032,7 +4093,17 @@ bool sthread_tls_create_with_dtor(sthread_tls_t *tls,
    (void)destructor;
    return (*tls = TlsAlloc()) != TLS_OUT_OF_INDEXES;
 #else
-   return pthread_key_create((pthread_key_t*)tls, destructor) == 0;
+   /* Darwin's pthread_key_t can be wider than our public handle. */
+   pthread_key_t key;
+   if (pthread_key_create(&key, destructor) != 0)
+      return false;
+   if ((pthread_key_t)(sthread_tls_t)key != key)
+   {
+      pthread_key_delete(key);
+      return false;
+   }
+   *tls = (sthread_tls_t)key;
+   return true;
 #endif
 }
 
