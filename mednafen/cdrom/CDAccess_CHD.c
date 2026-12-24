@@ -416,18 +416,18 @@ static bool CDAccess_CHD_Load_internal(CDAccess_CHD *self, const char *path, boo
     //log_cb(RETRO_LOG_INFO, "chd_parse '%s' track=%d lba=%d, pregap=%d pregap_dv=%d postgap=%d sectors=%d\n", tmp, self->NumTracks, self->Tracks[self->NumTracks].LBA, self->Tracks[self->NumTracks].pregap, self->Tracks[self->NumTracks].pregap_dv, self->Tracks[self->NumTracks].postgap, self->Tracks[self->NumTracks].sectors);
 
     plba += frames - self->Tracks[self->NumTracks].pregap_dv;
-    plba += self->Tracks[self->NumTracks].postgap;
+    /* A postgap has no frames in the image either. */
+    plba += postgap;
+    chd_offset -= postgap;
 
     // tracks are padded to a 4-frame boundary in chds, calculate the
     // next track's offset to generate correct block addresses
     if (frames % CD_TRACK_PADDING > 0)
       chd_offset += (frames + (CD_TRACK_PADDING - frames % CD_TRACK_PADDING)) - frames;
 
-    /* The disc also spans the virtual pregap of a track after the
-     * first, so the lead-out (and total_sectors) moves past it. */
-    numsectors += frames;
-    if (self->NumTracks != 1)
-      numsectors += self->Tracks[self->NumTracks].pregap;
+    /* The lead-out follows the last track: stored frames and the gaps
+     * that are not in the image. */
+    numsectors = plba;
     self->toc.first_track = 1;
     self->toc.last_track = self->NumTracks;
   }

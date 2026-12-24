@@ -74,11 +74,13 @@ for ver,hl in [(3,120),(4,108)]:
 # Three-track uncompressed V5 CHD for tools/chd_pregap_test.c, in its own
 # folder so the codec loop above does not pick it up. Track 2 has a pregap
 # that is not stored in the image (PGTYPE without 'V'); track 3 has one that
-# is (PGTYPE VAUDIO, counted in FRAMES). Each stored frame f carries its own
-# byte pattern so a reader that lands on the wrong frame is caught.
+# is (PGTYPE VAUDIO, counted in FRAMES). Track 2 also has a postgap, which is
+# never stored, and 7 frames, so one frame of padding follows it. Each stored
+# frame f carries its own byte pattern so a reader that lands on the wrong
+# frame is caught.
 pg=out/'pregap';pg.mkdir(exist_ok=True)
 tracks=[b'TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:8 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0\0',
- b'TRACK:2 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:8 PREGAP:3 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0\0',
+ b'TRACK:2 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:7 PREGAP:3 PGTYPE:MODE1 PGSUB:NONE POSTGAP:4\0',
  b'TRACK:3 TYPE:AUDIO SUBTYPE:NONE FRAMES:8 PREGAP:2 PGTYPE:VAUDIO PGSUB:NONE POSTGAP:0\0']
 pgraw=b''.join(bytes((f*29+j*7+1)&255 for j in range(2352))+bytes(96) for f in range(24))
 pghunks=len(pgraw)//hb;metaoff=124+4*pghunks;metas=b'';o=metaoff
