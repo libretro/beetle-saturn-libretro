@@ -189,13 +189,18 @@ static int chd_supply(CDAccess_CHD *self, const rchd_request_t *req, bool readin
 static int chd_read_hunk(CDAccess_CHD *self, uint32_t hunk)
 {
    rchd_request_t req;
-   int err = rchd_read_hunk_begin(self->chd, hunk, self->hunkmem);
+   int err;
+   /* hunkmem holds no hunk until this one is read */
+   self->oldhunk = -1;
+   err = rchd_read_hunk_begin(self->chd, hunk, NULL);
    if (err != RCHD_OK) return err;
    while ((err = rchd_read_step(self->chd, &req)) == RCHD_PENDING)
    {
       err = chd_supply(self, &req, true);
       if (err < 0) return err;
    }
+   if (err == RCHD_OK)
+      self->hunkmem = rchd_hunk_cache(self->chd);
    return err;
 }
 static bool chd_metadata_text(CDAccess_CHD *self, uint32_t tag,
@@ -245,8 +250,6 @@ static bool CDAccess_CHD_Load_internal(CDAccess_CHD *self, const char *path, boo
   if (!head || head->has_parent || !head->hunk_bytes ||
       head->hunk_bytes % CD_FRAME_SIZE || head->unit_bytes != CD_FRAME_SIZE)
      return false;
-  self->hunkmem = (uint8_t*)malloc(head->hunk_bytes);
-  if (!self->hunkmem) return false;
   self->oldhunk = -1;
 
   int plba = -150;
@@ -470,9 +473,6 @@ static void CDAccess_CHD_cleanup(CDAccess_CHD *self)
   if (self->file) filestream_close(self->file);
   free(self->precache);
   free(self->input);
-
-  if (self->hunkmem)
-    free(self->hunkmem);
 }
 
 static bool CDAccess_CHD_Read_Raw_Sector(CDAccess_CHD *self, uint8_t *buf, int32_t lba)
@@ -793,7 +793,7 @@ CDAccess *CDAccess_CHD_New(const char *path, bool image_memcache)
 
    if (!CDAccess_CHD_init(self, path, image_memcache))
    {
-      /* init's Load may have partially populated chd / hunkmem
+      /* init's Load may have partially populated chd
        * before failing - run cleanup so we don't leak. */
       CDAccess_CHD_cleanup(self);
       free(self);

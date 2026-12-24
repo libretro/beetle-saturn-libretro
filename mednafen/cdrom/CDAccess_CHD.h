@@ -94,8 +94,8 @@ struct CDAccess_CHD
    mapped_readahead ra; /* reads through mapped */
    uint8_t *precache, *input;
    size_t input_capacity;
-   /* hunk data cache */
-   uint8_t *hunkmem;
+   /* the last hunk read, where rchd decoded it; rchd's to free */
+   const uint8_t *hunkmem;
    /* last hunknum read */
    int oldhunk;
 };

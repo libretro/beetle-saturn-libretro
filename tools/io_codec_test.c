@@ -95,6 +95,23 @@ int main(int argc, char **argv)
          if (!sector_ok(cd, buf, 8))
          { printf("stale position after failed seek: %s\n", argv[1]); return 20; }
       }
+      if (mode == 2)
+      {
+         /* Hunk 3 damaged between two reads of hunk 0: whatever its
+          * decode leaves behind, hunk 0 is read back whole. */
+         rchd_request_t at;
+         if (!sector_ok(cd, buf, 0)) return 21;
+         if (rchd_hunk_location(ch->chd, 3, &at) != RCHD_OK) return 22;
+         if (at.length)
+         {
+            uint8_t *mid = ch->precache + at.offset + at.length / 2;
+            *mid ^= 0xFF;
+            cd->Read_Raw_Sector(cd, buf, 24);
+            *mid ^= 0xFF;
+            if (!sector_ok(cd, buf, 0))
+            { printf("bad hunk after a damaged one: %s\n", argv[1]); return 23; }
+         }
+      }
       for (i = 0; i < 96; i++)
       {
          unsigned frame = (i * 17) % 32, j;
