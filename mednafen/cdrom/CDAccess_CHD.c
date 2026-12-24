@@ -592,28 +592,26 @@ static bool CDAccess_CHD_Read_Raw_Sector(CDAccess_CHD *self, uint8_t *buf, int32
       }
     }
 
-    if (ct->DIFormat == DI_FORMAT_MODE1 || ct->DIFormat == DI_FORMAT_MODE2) {
-        memcpy(buf + 16, self->hunkmem + hunkofs, DI_Size_Table[ct->DIFormat]);
-    } else {
-        memcpy(buf, self->hunkmem + hunkofs, DI_Size_Table[ct->DIFormat]);
+    if (ct->DIFormat == DI_FORMAT_AUDIO && ct->RawAudioMSBFirst)
+    {
+      /* Big-endian samples: swap them on the way out of the hunk. */
+      const uint8_t *src = self->hunkmem + hunkofs;
+      int k;
+      for (k = 0; k < 2352; k += 8)
+      {
+        uint64_t v;
+        memcpy(&v, src + k, 8);
+        v = ((v & 0x00FF00FF00FF00FFULL) << 8) | ((v >> 8) & 0x00FF00FF00FF00FFULL);
+        memcpy(buf + k, &v, 8);
+      }
     }
+    else if (ct->DIFormat == DI_FORMAT_MODE1 || ct->DIFormat == DI_FORMAT_MODE2)
+      memcpy(buf + 16, self->hunkmem + hunkofs, DI_Size_Table[ct->DIFormat]);
+    else
+      memcpy(buf, self->hunkmem + hunkofs, DI_Size_Table[ct->DIFormat]);
 
     switch(ct->DIFormat)
     {
-      case DI_FORMAT_AUDIO:
-        if (ct->RawAudioMSBFirst)
-        {
-          /* Endian_A16_Swap folded: unconditional byte-pair swap. */
-          uint32_t k;
-          for (k = 0; k < 588 * 2; k++)
-          {
-            uint8_t t = buf[k * 2];
-            buf[k * 2]     = buf[k * 2 + 1];
-            buf[k * 2 + 1] = t;
-          }
-        }
-        break;
-
       case DI_FORMAT_MODE1:
         encode_mode1_sector(lba + 150, buf);
         break;
