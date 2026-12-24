@@ -4172,6 +4172,13 @@ static INLINE uint32_t SH7095_Cache_ReadAddressArray(SH7095* z, uint32_t A)
  return (z->CacheTags[ena][way] & (0x7FFFF << 10)) | ((~z->CacheTags[ena][way] & 1) << 2) | (z->Cache_LRU[ena] << 4);
 }
 
+/* A data access's MA stage ends a state after the MA stage ahead of it at
+ * the earliest: MA_until = max(MA_until, timestamp) + 1.  A stage that ran
+ * late (a wait for the multiplier or the divider, a cache miss, an earlier
+ * access of the same instruction) so holds back the access behind it, also
+ * when no fetch has brought the timestamp up to it in between.  Each access
+ * takes the state once: MemRead and MemWrite here, and the cache-hit read
+ * below in place of MemRead. */
 #define MemRead(IsInstr, T, region, CacheEnabled, A_, outval_, A, unmasked_A, cset, way_match)			\
 {														\
  __label__ EBRCase, MemReturn;											\
@@ -4190,7 +4197,7 @@ static INLINE uint32_t SH7095_Cache_ReadAddressArray(SH7095* z, uint32_t A)
  }														\
 														\
  if(IsInstr <= 0)												\
- { if((z->timestamp + 1) > z->MA_until) z->MA_until = (z->timestamp + 1); }						\
+ { z->MA_until = ((z->MA_until > z->timestamp) ? z->MA_until : z->timestamp) + 1; }						\
  else														\
   z->timestamp = ((sscpu_timestamp_t)(z->MA_until) > (sscpu_timestamp_t)(z->timestamp) ? (sscpu_timestamp_t)(z->MA_until) : (sscpu_timestamp_t)(z->timestamp));							\
 														\
@@ -4313,7 +4320,7 @@ static INLINE uint32_t SH7095_Cache_ReadAddressArray(SH7095* z, uint32_t A)
   SH7095_SetPEX(z, SH7095_PEX_CPUADDR);								\
  }										\
 										\
- if((z->timestamp + 1) > z->MA_until) z->MA_until = (z->timestamp + 1);		\
+ z->MA_until = ((z->MA_until > z->timestamp) ? z->MA_until : z->timestamp) + 1;		\
 										\
 										\
  switch(region)									\
@@ -4993,7 +5000,8 @@ do {                                                                            
  * do on a hit (MemRead, IsInstr <= 0): MA_until, the tag match, the LRU
  * update, the data.  Anything else -- another region, a misaligned
  * address, a miss, the cache-bypass hack or slave-call variants -- goes
- * to the handler, which redoes the MA_until max (idempotent). */
+ * to the handler with MA_until untouched, as the handler takes the MA
+ * stage's state itself and it is taken once an access. */
 #define SH7095_DEFINE_MEMREAD_CACHEHIT(T, bits)                                          \
 static FORCE_INLINE bool SH7095_MemRead_CacheHit_u##bits(SH7095* z, const uint32_t A, T* v) \
 {                                                                                        \
@@ -5005,7 +5013,7 @@ static FORCE_INLINE bool SH7095_MemRead_CacheHit_u##bits(SH7095* z, const uint32
  way = SH7095_Cache_FindWay(z->CacheTags[cset], A & (0x7FFFF << 10));                   \
  if(way < 0)                                                                             \
   return false;                                                                          \
- if((z->timestamp + 1) > z->MA_until) z->MA_until = (z->timestamp + 1);                 \
+ z->MA_until = ((z->MA_until > z->timestamp) ? z->MA_until : z->timestamp) + 1;               \
  z->Cache_LRU[cset] = (z->Cache_LRU[cset] & LRU_Update_Tab[way].AND) | LRU_Update_Tab[way].OR; \
  *v = *(T*)&z->CacheData[cset][way][NE32ASU8_IDX_ADJ(T, A & 0x0F)];                      \
  return true;                                                                            \
