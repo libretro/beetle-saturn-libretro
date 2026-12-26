@@ -69,6 +69,15 @@ static MDFN_HOT void DummyWrite(uint32_t A, uint16_t *DB)
    (void)DB;
 }
 
+/* The BIOS takes any ID from 0xC0 to 0xDF the same way: it cuts the boot
+   animation short, does not start the disc by itself, and skips the
+   language and clock screens when the clock was never set. */
+static MDFN_HOT void TestCart_ID_Read(uint32_t A, uint16_t *DB)
+{
+   if((A & ~1) == 0x04FFFFFE)
+      *DB = 0xC0;
+}
+
 static int32_t DummyUpdate(int32_t timestamp)
 {
    (void)timestamp;
@@ -237,6 +246,10 @@ bool CART_Init(const int cart_type, const struct STVROMSource *rom_src, const ch
 
       case CART_CS1RAM_16M:
          CART_CS1RAM_Init(&Cart);
+         break;
+
+      case CART_TEST:
+         CartInfo_CS01_SetRW8W16(&Cart, 0x04F00000, 0x04FFFFFF, TestCart_ID_Read, NULL, NULL);
          break;
 
       case CART_BOOTROM:

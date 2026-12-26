@@ -790,6 +790,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
          { "Extended RAM (4MB)", NULL },
          { "The King of Fighters '95", NULL },
          { "Ultraman: Hikari no Kyojin Densetsu", NULL },
+         { "Test Cartridge", NULL },
          { NULL, NULL },
       },
       "Auto Detect"
