@@ -2165,6 +2165,7 @@ bool MDFN_COLD InitCommon(const unsigned cpucache_emumode, const unsigned horrib
          { CART_CS1RAM_16M, _("16MiB CS1 RAM") },
          { CART_NLMODEM,    _("Netlink Modem") },
          { CART_STV,        _("Sega Titan Video (ST-V)") },
+         { CART_TEST,       "Test Cartridge" },
          { CART_BOOTROM,    _("Bootable ROM") }
       };
       const char* cn = NULL;
