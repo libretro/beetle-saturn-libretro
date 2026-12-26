@@ -515,6 +515,8 @@ static void check_variables(bool startup)
          setting_cart = CART_KOF95;
       else if (!strcmp(var.value, "Ultraman: Hikari no Kyojin Densetsu") || !strcmp(var.value, "ultraman"))
          setting_cart = CART_ULTRAMAN;
+      else if (!strcmp(var.value, "Test Cartridge") || !strcmp(var.value, "test"))
+         setting_cart = CART_TEST;
    }
 
    var.key = "beetle_saturn_multitap_port1";
