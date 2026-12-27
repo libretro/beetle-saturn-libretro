@@ -37,6 +37,7 @@ Save as foo.m3u and use this file in place of each disk's individual cue sheet.
 - mpr-17933.bin (3240872c70984b6cbfda1586cab68dbe)
 - mpr-18811-mx.ic1 (255113ba943c92a54facd25a10fd780c)
 - mpr-19367-mx.ic1 (1cd19988d1d72a3e7caa0b73234c96b4)
+- Sega Saturn Test Menu V1.0f.bin (d188ba1c9f0f244de73042c83e00aa21)
 
 ## Options
 

@@ -65,6 +65,8 @@ const char *MDFN_GetSettingS(const char *name)
       return "mpr-19367-mx.ic1";
    if (!strcmp("ss.cart.satar4mp_path", name))
       return "satar4mp.bin";
+   if (!strcmp("ss.cart.test_path", name))
+      return "Sega Saturn Test Menu V1.0f.bin";
    if (!strcmp("ss.mpeg_card_path", name))
       return "mpeg_card.bin";
    return NULL;

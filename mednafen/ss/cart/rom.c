@@ -41,14 +41,15 @@
 void SS_SetPhysMemMap(uint32_t Astart, uint32_t Aend, uint16_t *ptr, uint32_t length, bool is_writeable);
 
 static uint16_t ROM[0x100000];
+static uint32_t ROM_Mask;
 
 static MDFN_HOT void ROM_Read(uint32_t A, uint16_t *DB)
 {
    /* TODO: Check mirroring. */
-   *DB = *(uint16_t*)((uint8_t*)ROM + (A & 0x1FFFFE));
+   *DB = *(uint16_t*)((uint8_t*)ROM + (A & ROM_Mask));
 }
 
-void CART_ROM_Init(struct CartInfo *c, RFILE *str)
+void CART_ROM_Init(struct CartInfo *c, RFILE *str, uint32_t size)
 {
    unsigned i;
 
@@ -59,15 +60,15 @@ void CART_ROM_Init(struct CartInfo *c, RFILE *str)
     * any short / failed read and zero the buffer so subsequent
     * byte-swap and SS_SetPhysMemMap install a known-blank region
     * instead of stale data from a prior game.  CART_ROM_Init returns
-    * void (its only callers in cart.c are the KOF95 / ULTRAMAN slot
-    * paths, which do not check), so the cart slot is still installed
+    * void (its only callers in cart.c are the KOF95 / ULTRAMAN / TEST
+    * slot paths, which do not check), so the cart slot is still installed
     * -- just over zeros.  filestream_read returns bytes read (or a
     * value < expected on EOF / short file / read error), so a single
     * `!=` check covers every short-read variant. */
-   if(filestream_read(str, ROM, 0x200000) != 0x200000)
-      memset(ROM, 0, 0x200000);
+   if(filestream_read(str, ROM, size) != size)
+      memset(ROM, 0, size);
 
-   for(i = 0; i < 0x100000; i++)
+   for(i = 0; i < size / 2; i++)
    {
       /* MDFN_de16msb<true> folded: aligned BE 16-bit decode.
        * On MSB_FIRST host: ROM[i] = ROM[i] (no-op). On LE host:
@@ -77,6 +78,7 @@ void CART_ROM_Init(struct CartInfo *c, RFILE *str)
 #endif
    }
 
-   SS_SetPhysMemMap(0x02000000, 0x03FFFFFF, ROM, 0x200000, false);
+   ROM_Mask = (size - 1) & ~1U;
+   SS_SetPhysMemMap(0x02000000, 0x03FFFFFF, ROM, size, false);
    CartInfo_CS01_SetRW8W16(c, 0x02000000, 0x03FFFFFF, ROM_Read, NULL, NULL);
 }
