@@ -217,7 +217,7 @@ bool CART_Init(const int cart_type, const struct STVROMSource *rom_src, const ch
 
             if(fp)
             {
-               CART_ROM_Init(&Cart, fp);
+               CART_ROM_Init(&Cart, fp, 0x200000);
                filestream_close(fp);
             }
          }
@@ -249,8 +249,26 @@ bool CART_Init(const int cart_type, const struct STVROMSource *rom_src, const ch
          break;
 
       case CART_TEST:
+      {
+         char fpath[4096];
+         const char *path_cxx = MDFN_GetSettingS("ss.cart.test_path");
+         if(path_cxx)
+         {
+            const char *path = MDFN_MakeFName(fpath, sizeof(fpath), MDFNMKF_FIRMWARE, 0, path_cxx);
+            RFILE      *fp   = filestream_open(path,
+                  RETRO_VFS_FILE_ACCESS_READ,
+                  RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK);
+
+            /* Optional: without the ROM the cart is only its ID */
+            if(fp)
+            {
+               CART_ROM_Init(&Cart, fp, 0x80000);
+               filestream_close(fp);
+            }
+         }
          CartInfo_CS01_SetRW8W16(&Cart, 0x04F00000, 0x04FFFFFF, TestCart_ID_Read, NULL, NULL);
-         break;
+      }
+      break;
 
       case CART_BOOTROM:
       {
