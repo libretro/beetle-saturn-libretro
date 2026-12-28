@@ -1823,28 +1823,54 @@ int main(void)
       expect_true("FRAT 1 row",          MPEG_MapRow(&ds, 223, 224, &sy));
       expect_eq  ("FRAT 1 row is identity", (uint32_t)sy, 223);
 
-      /* Mosaic quantises to blocks of N+1, anchored at source zero. */
+      /* Mosaic quantises to blocks of 2^N, anchored at source zero.
+         Values above 10 give the largest block. */
       memset(&ds, 0, sizeof(ds));
+      ds.w = 704; ds.h = 480;
+
+      {
+         static const struct { uint8_t n; uint32_t size; } moz[] =
+         {
+            { 0, 1 }, { 1, 2 }, { 2, 4 }, { 3, 8 }, { 4, 16 }, { 8, 256 },
+            { 10, 1024 }, { 11, 1024 }, { 0xFE, 1024 }
+         };
+         unsigned m;
+
+         for(m = 0; m < sizeof(moz) / sizeof(moz[0]); m++)
+         {
+            unsigned bad_col = 0, bad_row = 0;
+
+            ds.moz_h = ds.moz_v = moz[m].n;
+
+            for(i = 0; i < 704; i++)
+               if(!MPEG_MapCol(&ds, i, 704, &sx)
+                  || (uint32_t)sx != (i / moz[m].size) * moz[m].size)
+                  bad_col++;
+
+            for(i = 0; i < 480; i++)
+               if(!MPEG_MapRow(&ds, i, 480, &sy)
+                  || (uint32_t)sy != (i / moz[m].size) * moz[m].size)
+                  bad_row++;
+
+            expect_eq("mosaic cols off their block", bad_col, 0);
+            expect_eq("mosaic rows off their block", bad_row, 0);
+         }
+      }
+
+      /* The axes are separate. */
+      ds.moz_h = 3;
+      ds.moz_v = 1;
+      expect_true("mosaic col maps",  MPEG_MapCol(&ds, 15, 704, &sx));
+      expect_eq  ("mosaic col block", (uint32_t)sx, 8);
+      expect_true("mosaic row maps",  MPEG_MapRow(&ds, 15, 480, &sy));
+      expect_eq  ("mosaic row block", (uint32_t)sy, 14);
+
       ds.w = 352; ds.h = 240;
-      ds.moz_h = 3;   /* 4-pixel blocks */
-      ds.moz_v = 1;   /* 2-line blocks  */
-
-      for(i = 0; i < 8; i++)
-      {
-         expect_true("mosaic col maps", MPEG_MapCol(&ds, i, 352, &sx));
-         expect_eq  ("mosaic col block", (uint32_t)sx, (i / 4) * 4);
-      }
-
-      for(i = 0; i < 6; i++)
-      {
-         expect_true("mosaic row maps", MPEG_MapRow(&ds, i, 240, &sy));
-         expect_eq  ("mosaic row block", (uint32_t)sy, (i / 2) * 2);
-      }
 
       /* Mosaic must not push a block origin outside the picture and
          then sample it anyway: quantisation happens before the range
          test, so a source coordinate is either valid or border. */
-      ds.moz_h = 63;
+      ds.moz_h = 6;   /* 64-pixel blocks */
       for(i = 0; i < 352; i++)
       {
          if(MPEG_MapCol(&ds, i, 100, &sx))
