@@ -1391,18 +1391,28 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
       break;
 
       case MPEG_CMD_SET_VIDEOEFF:
+      {
          /* CDC_MpSetVeff(itp, trp, moz_h, moz_v, soft_h, soft_v) packs
-            six bytes across CR2..CR4. */
-         Display.itp    = cd[1] >> 8;
-         Display.trp    = cd[1] & 0xFF;
-         Display.moz_h  = cd[2] >> 8;
-         Display.moz_v  = cd[2] & 0xFF;
-         Display.soft_h = cd[3] >> 8;
-         Display.soft_v = cd[3] & 0xFF;
+            six bytes across CR2..CR4.  Each can leave its setting alone:
+            MPG_WnSetSoft sends only the last two. */
+         const uint8_t itp    = cd[1] >> 8;
+         const uint8_t trp    = cd[1] & 0xFF;
+         const uint8_t moz_h  = cd[2] >> 8;
+         const uint8_t moz_v  = cd[2] & 0xFF;
+         const uint8_t soft_h = cd[3] >> 8;
+         const uint8_t soft_v = cd[3] & 0xFF;
+
+         if(!(itp & MPEG_VEF_KEEP))    Display.itp    = itp;
+         if(!(trp & MPEG_VEF_KEEP))    Display.trp    = trp;
+         if(moz_h != MPEG_NOCHG8)      Display.moz_h  = moz_h;
+         if(moz_v != MPEG_NOCHG8)      Display.moz_v  = moz_v;
+         if(!(soft_h & MPEG_VEF_KEEP)) Display.soft_h = soft_h;
+         if(!(soft_v & MPEG_VEF_KEEP)) Display.soft_v = soft_v;
 
          MPEGReport(base_status, out);
          *hirq |= MPEG_HIRQ_MPCM;
-         break;
+      }
+      break;
 
       case MPEG_CMD_SET_IMAGE:
       {

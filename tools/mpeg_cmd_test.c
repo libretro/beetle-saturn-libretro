@@ -1412,6 +1412,28 @@ int main(void)
       expect_eq("soften h",      d->soft_h, MPEG_SOFT_ON);
       expect_eq("soften v",      d->soft_v, MPEG_SOFT_ON);
 
+      /* No change in every byte but the soften ones, as MPG_WnSetSoft
+         sends it.  Stored as a value, the key's would hide the whole
+         picture. */
+      Cmd(MPEG_CMD_SET_VIDEOEFF, 0, 0xFFFF, 0xFFFF, 0x0000);
+
+      expect_eq("interpolation kept", d->itp,    MPEG_ITP_CH);
+      expect_eq("luminance key kept", d->trp,    MPEG_TRP_128);
+      expect_eq("mosaic h kept",      d->moz_h,  0x03);
+      expect_eq("mosaic v kept",      d->moz_v,  0x07);
+      expect_eq("soften h set",       d->soft_h, 0);
+      expect_eq("soften v set",       d->soft_v, 0);
+
+      /* Bit 7 alone means no change too, but not in a mosaic byte. */
+      Cmd(MPEG_CMD_SET_VIDEOEFF, 0, 0x8080, 0x0002, 0x0180);
+
+      expect_eq("interpolation kept by bit 7", d->itp,    MPEG_ITP_CH);
+      expect_eq("luminance key kept by bit 7", d->trp,    MPEG_TRP_128);
+      expect_eq("mosaic h off",                d->moz_h,  0);
+      expect_eq("mosaic v changed",            d->moz_v,  0x02);
+      expect_eq("soften h on",                 d->soft_h, MPEG_SOFT_ON);
+      expect_eq("soften v kept by bit 7",      d->soft_v, 0);
+
       /* The luma plane must track the decoded picture, since the
          luminance key thresholds on it and cannot recover it from the
          converted RGB. */

@@ -315,7 +315,8 @@ enum
    SET_VIDEO_EFFECTS fields.  SBL CDC_MPITP_* / CDC_MPTRP_* /
    CDC_MPSOFT_*.  Interpolation and soften are per-axis switches; the
    transparent-bit field is a luminance key with the threshold in its
-   low two bits; mosaic is a per-axis ratio.
+   low two bits; mosaic is a per-axis ratio.  Bit 7 leaves a
+   setting alone, except in a mosaic byte, where only MPEG_NOCHG8 does.
 */
 enum
 {
@@ -331,7 +332,9 @@ enum
  MPEG_TRP_MASK = 0x03,
  MPEG_TRP_MAG = 0x04, /* enlarge the keyed region */
 
- MPEG_SOFT_ON = 0x01  /* soften along this axis */
+ MPEG_SOFT_ON = 0x01, /* soften along this axis */
+
+ MPEG_VEF_KEEP = 0x80 /* leave this setting alone */
 };
 
 /*
