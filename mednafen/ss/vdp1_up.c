@@ -36,9 +36,13 @@
 ** height only. A native word holds two dots and becomes a block of 2x2 words.
 ** The two words side by side in a block hold the same two dots.
 **
-** Rotated and double-density framebuffers are not drawn here. A command for one
-** of them marks the 2x framebuffer stale (VDP1_UpStale), and the native one is
-** shown instead.
+** A double-density command already has a coordinate for each row at 2x, so it is
+** drawn at twice the width only. The native framebuffer keeps one field's rows.
+** The 2x one keeps both, so a picture shown for two fields has all its lines.
+**
+** Rotated framebuffers are not drawn here, and neither are 8 bpp ones in double
+** density, which already have every dot of the 2x picture. A command for one of
+** these marks the 2x framebuffer stale, and the native one is shown instead.
 */
 
 #include "vdp1_common.h"
@@ -54,6 +58,7 @@ uint16_t VDP1_UpFB[2][VDP1_UP_W * VDP1_UP_H];
 
 static unsigned Which;		/* Index of the framebuffer being drawn */
 static unsigned ShiftX;		/* Log2 of the horizontal scale: 1, or 0 in 8 bpp */
+static unsigned ShiftY;		/* Log2 of the vertical scale: 1, or 0 in double density */
 static int32_t Budget;
 
 static struct
@@ -282,7 +287,7 @@ static MDFN_FORCE_INLINE void DrawLineT(line_vertex p0, line_vertex p1, const ui
  {
   const int32_t abs_dt = abs(p1.t - p0.t);
   const int32_t native_dx = abs_dx >> ShiftX;
-  const int32_t native_dy = abs_dy >> 1;
+  const int32_t native_dy = abs_dy >> ShiftY;
   const int32_t native_n = ((native_dx > native_dy) ? native_dx : native_dy) + 1;
   const bool eos = (bool)(VDP1_FBCR & VDP1_FBCR_EOS);
 
@@ -438,13 +443,15 @@ static bool SetupCommand(const uint16_t mode)
  if(!VDP1_UpEnabled || VDP1_UpStale[Which])
   return false;
 
- if((VDP1_TVMR & VDP1_TVMR_ROTATE) || (VDP1_FBCR & VDP1_FBCR_DIE))
+ ShiftX = (VDP1_TVMR & VDP1_TVMR_8BPP) ? 0 : 1;
+ ShiftY = (VDP1_FBCR & VDP1_FBCR_DIE) ? 0 : 1;
+
+ if((VDP1_TVMR & VDP1_TVMR_ROTATE) || !(ShiftX | ShiftY))
  {
   VDP1_UpStale[Which] = true;
   return false;
  }
 
- ShiftX = (VDP1_TVMR & VDP1_TVMR_8BPP) ? 0 : 1;
  Clip.mesh = (bool)(mode & 0x100);
 
  if(Clip.mesh && VDP1_MeshImproved && ShiftX)
@@ -459,7 +466,7 @@ static bool SetupCommand(const uint16_t mode)
  Clip.x0 = 0;
  Clip.y0 = 0;
  Clip.x1 = ((VDP1_SysClipX & 0x3FF) << ShiftX) + ShiftX;
- Clip.y1 = ((VDP1_SysClipY & 0x3FF) << 1) + 1;
+ Clip.y1 = ((VDP1_SysClipY & 0x3FF) << ShiftY) + ShiftY;
 
  if(Clip.x1 > VDP1_UP_W - 1)
   Clip.x1 = VDP1_UP_W - 1;
@@ -467,9 +474,9 @@ static bool SetupCommand(const uint16_t mode)
   Clip.y1 = VDP1_UP_H - 1;
 
  Clip.ux0 = (VDP1_UserClipX0 & 0x3FF) << ShiftX;
- Clip.uy0 = (VDP1_UserClipY0 & 0x3FF) << 1;
+ Clip.uy0 = (VDP1_UserClipY0 & 0x3FF) << ShiftY;
  Clip.ux1 = ((VDP1_UserClipX1 & 0x3FF) << ShiftX) + ShiftX;
- Clip.uy1 = ((VDP1_UserClipY1 & 0x3FF) << 1) + 1;
+ Clip.uy1 = ((VDP1_UserClipY1 & 0x3FF) << ShiftY) + ShiftY;
  Clip.outside = (mode & 0x600) == 0x600;
 
  if((mode & 0x600) == 0x400)
@@ -511,12 +518,13 @@ static void ExpandQuad(line_vertex* p)
  const int32_t dy = p[2].y - p[0].y;
  const int32_t sum_x = p[0].x + p[1].x + p[2].x + p[3].x;
  const int32_t sum_y = p[0].y + p[1].y + p[2].y + p[3].y;
+ const bool one_row = p[0].y == p[1].y && p[0].y == p[2].y && p[0].y == p[3].y;
  int i;
 
  /* All the lines of a flat quad cover one another, even if its corners cross.
   * VDP1_Up_Advance() draws each line twice, so that it fills its blocks. */
- Quad.flat_y = p[0].y == p[1].y && p[0].y == p[2].y && p[0].y == p[3].y;
- Quad.flat_x = !Quad.flat_y && ShiftX && p[0].x == p[1].x && p[0].x == p[2].x && p[0].x == p[3].x;
+ Quad.flat_y = one_row && ShiftY;
+ Quad.flat_x = !one_row && ShiftX && p[0].x == p[1].x && p[0].x == p[2].x && p[0].x == p[3].x;
 
  for(i = 0; i < 4; i++)
  {
@@ -552,7 +560,7 @@ static void ExpandQuad(line_vertex* p)
    oy = 0;
 
   p[i].x = ShiftX ? (p[i].x * 2 + ox) : p[i].x;
-  p[i].y = p[i].y * 2 + oy;
+  p[i].y = ShiftY ? (p[i].y * 2 + oy) : p[i].y;
  }
 }
 
@@ -797,12 +805,16 @@ void VDP1_Up_Line(const uint16_t* cmd_data)
    line_vertex q1 = p[1];
 
    q0.x = q0.x * (1 + (int32_t)ShiftX);
-   q0.y = q0.y * 2;
+   q0.y = q0.y * (1 + (int32_t)ShiftY);
    q1.x = q1.x * (1 + (int32_t)ShiftX);
-   q1.y = q1.y * 2;
+   q1.y = q1.y * (1 + (int32_t)ShiftY);
 
    if(abs(dx) >= abs(dy))
    {
+    /* In double density a native dot is one row high here. */
+    if(i && !ShiftY)
+     break;
+
     if(ShiftX)
     {
      q0.x += (dx < 0);
@@ -817,8 +829,11 @@ void VDP1_Up_Line(const uint16_t* cmd_data)
     if(i && !ShiftX)
      break;
 
-    q0.y += (dy < 0);
-    q1.y += (dy > 0);
+    if(ShiftY)
+    {
+     q0.y += (dy < 0);
+     q1.y += (dy > 0);
+    }
     q0.x += i;
     q1.x += i;
    }

@@ -233,6 +233,47 @@ static void test_flat_quad(void)
    check(drawn == 128 && !wrong, "flat quad: the two columns of a flat sprite differ");
 }
 
+/* A double-density command already has a coordinate for each row at 2x. The native
+ * framebuffer has the rows of one field, and the 2x framebuffer those of both. */
+static void test_double_density(void)
+{
+   static const uint16_t polygon[0x10] = { 0x0004, 0, RGB_OPAQUE, RED, 0, 0,
+                                           10, 21, 29, 21, 29, 60, 10, 60 };
+   static const uint16_t line[0x10] = { 0x0006, 0, RGB_OPAQUE, RED, 0, 0, 10, 33, 29, 33 };
+   unsigned field, x, y;
+
+   for (field = 0; field < 2; field++)
+   {
+      unsigned native = 0, wrong = 0;
+
+      VDP1_FBCR = VDP1_FBCR_DIE | (field ? VDP1_FBCR_DIL : 0);
+      start(polygon);
+      finish();
+      check(!VDP1_UpStale[FBDrawWhich], "double density: a polygon is not drawn at 2x");
+      for (y = 0; y < 128; y++)
+      for (x = 0; x < 128; x++)
+      {
+         wrong += (up_dot(x, y) != 0) != (x >= 20 && x < 60 && y >= 21 && y <= 60);
+         if ((y & 1) == field && !(x & 1) && native_dot(x >> 1, y >> 1))
+         {
+            native++;
+            wrong += up_dot(x, y) != native_dot(x >> 1, y >> 1);
+         }
+      }
+      check(native == 20 * 20 && !wrong, "double density: a polygon has other rows at 2x");
+
+      wrong = 0;
+      start(line);
+      finish();
+      check(!VDP1_UpStale[FBDrawWhich], "double density: a line is not drawn at 2x");
+      for (y = 0; y < 128; y++)
+      for (x = 0; x < 128; x++)
+         wrong += (up_dot(x, y) != 0) != (x >= 20 && x < 60 && y == 33);
+      check(!wrong, "double density: a line has other rows at 2x");
+   }
+   VDP1_FBCR = 0;
+}
+
 int main(void)
 {
    VDP1_Init();
@@ -243,6 +284,7 @@ int main(void)
    test_in_step();
    test_shrunk_texture();
    test_flat_quad();
+   test_double_density();
 
    if (failures)
       return 1;
