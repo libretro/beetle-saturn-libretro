@@ -1358,14 +1358,31 @@ int main(void)
             expect_true("scsp pull answers", MPEG_GetAudioSample(smp));
             expect_eq  ("scsp left muted",   smp[0], 0);
 
-            /* The default bit overrides the channel bits. */
-            Cmd(MPEG_CMD_SET_DECMETHOD, MPEG_MUT_DFL | MPEG_MUT_L,
+            /* Software sets the fixed bit with every value, so it must
+               not undo the channel bits: SBL mutes both with 0x07. */
+            Cmd(MPEG_CMD_SET_DECMETHOD, MPEG_MUT_DFL | MPEG_MUT_L | MPEG_MUT_R,
                 MPEG_NOCHG16, 0, MPEG_NOCHG16);
             n = MPEG_ReadAudio(pcm, 64);
-            nonzero_l = 0;
+            nonzero_l = nonzero_r = 0;
             for(i = 0; i < n; i++)
+            {
                if(pcm[i * 2 + 0]) nonzero_l = 1;
-            expect_true("default bit overrides channel mute", nonzero_l);
+               if(pcm[i * 2 + 1]) nonzero_r = 1;
+            }
+            expect_true("audio left to mute",             n > 0);
+            expect_true("left muted with the fixed bit",  !nonzero_l);
+            expect_true("right muted with the fixed bit", !nonzero_r);
+
+            Cmd(MPEG_CMD_SET_DECMETHOD, MPEG_MUT_DFL, MPEG_NOCHG16, 0, MPEG_NOCHG16);
+            n = MPEG_ReadAudio(pcm, 64);
+            nonzero_l = nonzero_r = 0;
+            for(i = 0; i < n; i++)
+            {
+               if(pcm[i * 2 + 0]) nonzero_l = 1;
+               if(pcm[i * 2 + 1]) nonzero_r = 1;
+            }
+            expect_true("left audible with the fixed bit alone",  nonzero_l);
+            expect_true("right audible with the fixed bit alone", nonzero_r);
          }
       }
    }
