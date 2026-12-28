@@ -78,6 +78,10 @@ ever edited in this core.
   same bitmap written plainly and read in T0 T1. Halves of one split chip
   and the 352-wide cases read in place. Any change to how vdp2_render.c
   fetches NBG0's or NBG1's character or bitmap data runs it.
+- `python3 tools/vdp2_active_test.py CORE` - geometry and visible
+  pixels as VDP2 switches width and moves between 224p, 240p,
+  PAL 256p and 480i. Uses a synthetic BIOS and checks fixed-area
+  presentation as well.
 - `sh tools/sched_exactness_test.sh GAME [FRAMES]` - the exact
   shortcuts: in ss.c the idle DMA polls and the sound event outside the
   event list, in scsp.inc the silent-slot path, in sh7095.inc the FRC

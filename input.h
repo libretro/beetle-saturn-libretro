@@ -20,7 +20,7 @@ void input_init_env( retro_environment_t environ_cb );
 
 void input_init(void);
 
-void input_set_geometry( unsigned width, unsigned height );
+void input_set_geometry(unsigned height, int y_offset);
 
 void input_set_env( retro_environment_t environ_cb );
 

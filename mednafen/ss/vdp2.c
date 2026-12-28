@@ -571,12 +571,12 @@ static INLINE int32_t AddHCounter(const sscpu_timestamp_t event_timestamp, int32
     }
     lib->vdp1_hires8 = VDP1_GetLine(VCounter, lib->vdp1_line, lib->vdp1_mesh_line, lib->vdp1_line_alt, lib->vdp1_mesh_line_alt, &lib->vdp1_alt_valid, (HRes & 1) ? 352 : 320, (int32_t)RotParams[0].XstAccum >> 1, (int32_t)RotParams[0].YstAccum >> 1, (int32_t)RotParams[0].DX >> 1, (int32_t)RotParams[0].DY >> 1); // Always call, has side effects.
     lib->vdp1_alt_hires8 = lib->vdp1_hires8;
-    VDP2REND_DrawLine(InternalVB ? -1 : VCounter, CRTLineCounter, !Odd);
+    VDP2REND_DrawLine(InternalVB ? -1 : VCounter, CRTLineCounter, !Odd, true);
     CRTLineCounter++;
    }
    else if(VPhase == VPHASE_TOP_BORDER || VPhase == VPHASE_BOTTOM_BORDER)
    {
-    VDP2REND_DrawLine(-1, CRTLineCounter, !Odd);
+    VDP2REND_DrawLine(-1, CRTLineCounter, !Odd, false);
     CRTLineCounter++;
    }
   }

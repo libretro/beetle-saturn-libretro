@@ -41,7 +41,12 @@ Save as foo.m3u and use this file in place of each disk's individual cue sheet.
 ## Options
 
 * CD Image Cache - Loads the complete image in memory at startup
-* Initial Scanline - Sets the first scanline to be drawn on screen
-* Initial Scanline PAL - Sets the first scanline to be drawn on screen for PAL systems
-* Last Scanline - Sets the last scanline to be drawn on screen
-* Last Scanline PAL - Sets the last scanline to be drawn on screen for PAL systems
+* Display Area
+  * **Fixed Scanlines** (default) — Manual framing. Use Initial Scanline and
+    Last Scanline (separate settings for NTSC and PAL) to choose the vertical
+    bounds, and Horizontal Overscan Mask to trim the left and right edges.
+  * **Active Area** — Automatic framing. Show the game's active width and
+    height, without the surrounding border, and present at 4:3. The scanline
+    and Horizontal Overscan Mask settings are ignored. In RetroArch, use
+    **Core Provided** aspect ratio and turn off **Integer Scaling** to keep the
+    same on-screen size as the game changes resolution.

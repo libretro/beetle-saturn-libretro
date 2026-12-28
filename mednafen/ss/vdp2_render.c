@@ -85,6 +85,8 @@ static bool ShowHOverscan;
 bool DoHBlend; // LibRetro: non-static for accessibility
 static int LineVisFirst, LineVisLast;
 static uint32_t NextOutLine;
+static bool ActiveArea;
+static unsigned ActiveFirstLine, ActiveEndLine;
 static bool Clock28M;
 static unsigned VisibleLines;
 static struct VDP2Rend_LIB LIB[256];
@@ -4564,9 +4566,10 @@ static INLINE void LoadLineState(const VDP2LineState* st)
 
 static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line, const bool field)
 {
- const int32_t tvdw = ((!CorrectAspect || Clock28M) ? 352 : 330) << ((HRes & 0x2) >> 1);
  const unsigned rbg_w = ((HRes & 0x1) ? 352 : 320);
  const unsigned w = ((HRes & 0x1) ? 352 : 320) << ((HRes & 0x2) >> 1);
+ const int32_t tvdw = ActiveArea ? (int32_t)w
+                       : ((!CorrectAspect || Clock28M) ? 352 : 330) << ((HRes & 0x2) >> 1);
  const int32_t tvxo = ((int32_t)(0) > (int32_t)((int32_t)(tvdw - w) >> 1) ? (int32_t)(0) : (int32_t)((int32_t)(tvdw - w) >> 1));
  uint32_t back_rgb24;
  uint32_t border_ncf;
@@ -4592,7 +4595,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
 
  espec->LineWidths[out_line] = tvdw;
 
- if(!ShowHOverscan)
+ if(!ShowHOverscan && !ActiveArea)
  {
   const int32_t ntdw = tvdw * 1024 / 1056;
   const int32_t tadj = ((int32_t)(0) > (int32_t)(espec->DisplayRect.x - ((tvdw - ntdw) >> 1)) ? (int32_t)(0) : (int32_t)(espec->DisplayRect.x - ((tvdw - ntdw) >> 1)));
@@ -5229,7 +5232,9 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
  {
   const int32_t mirror_line = (int32_t)out_line ^ 1;
   const int32_t rect_end = espec->DisplayRect.y + espec->DisplayRect.h;
-  if(mirror_line >= espec->DisplayRect.y && mirror_line < rect_end)
+   /* Active-area draws use the full surface, including any scanout
+      past the fixed raster. The paired row is in the same field line. */
+   if(ActiveArea || (mirror_line >= espec->DisplayRect.y && mirror_line < rect_end))
   {
    const int32_t  col_off  = espec->DisplayRect.x;
    const int32_t  row_pix  = espec->surface->w - col_off;
@@ -5642,6 +5647,13 @@ void VDP2REND_Kill(void)
 #endif
 }
 
+/* Set on the producer before emulation, after the previous frame drained.
+   The next frame's draw queue publishes it to the renderer thread. */
+void VDP2REND_SetActiveArea(bool active)
+{
+ ActiveArea = active;
+}
+
 void VDP2REND_StartFrame(struct EmulateSpecStruct* espec_arg, const bool clock28m, const int SurfInterlaceField)
 {
  LatchEXBG();
@@ -5651,6 +5663,8 @@ void VDP2REND_StartFrame(struct EmulateSpecStruct* espec_arg, const bool clock28
  ProgressiveLineStateValid[1] = false;
 
  espec = espec_arg;
+ ActiveFirstLine = 0;
+ ActiveEndLine = 0;
 
  if(SurfInterlaceField >= 0)
  {
@@ -5661,10 +5675,50 @@ void VDP2REND_StartFrame(struct EmulateSpecStruct* espec_arg, const bool clock28
  else
   espec->InterlaceOn = false;
 
- espec->DisplayRect.x = (ShowHOverscan ? 0 : 10);
+ espec->DisplayRect.x = (ShowHOverscan || ActiveArea) ? 0 : 10;
  espec->DisplayRect.y = LineVisFirst << espec->InterlaceOn;
  espec->DisplayRect.w = 0;
  espec->DisplayRect.h = (LineVisLast + 1 - LineVisFirst) << espec->InterlaceOn;
+ if(ActiveArea)
+ {
+  espec->DisplayRect.y = 0;
+  espec->DisplayRect.h = VisibleLines << espec->InterlaceOn;
+ }
+}
+
+/* Libretro takes one width for the whole frame. If TVMD changed mid-field,
+   keep the widest active line and clear the unwritten tail of shorter rows. */
+static void SetActiveFrameWidth(void)
+{
+ const int step = espec->InterlaceOn && ProducerDeinterlaceMode == VDP2_DEINT_NORMAL ? 2 : 1;
+ const int first = espec->DisplayRect.y + (step == 2 ? espec->InterlaceField : 0);
+ const int end = espec->DisplayRect.y + espec->DisplayRect.h;
+ int32_t width = espec->LineWidths[first];
+ bool mixed = false;
+ int y;
+
+ for(y = first + step; y < end; y += step)
+ {
+  const int32_t row_width = espec->LineWidths[y];
+  if(row_width != width)
+   mixed = true;
+  if(row_width > width)
+   width = row_width;
+ }
+
+ if(mixed)
+ {
+  for(y = first; y < end; y += step)
+  {
+   const int32_t row_width = espec->LineWidths[y];
+   if(row_width < width)
+   {
+    uint32_t *row = MDFN_Surface_Line(espec->surface, y, SpillRow);
+    MDFN_FastArraySet(row + row_width, MAKECOLOR(0, 0, 0, 0), width - row_width);
+    espec->LineWidths[y] = width;
+   }
+  }
+ }
 }
 
 void VDP2REND_EndFrame(void)
@@ -5718,6 +5772,17 @@ void VDP2REND_EndFrame(void)
   } while(++NextOutLine < VisibleLines);
  }
 
+ if(ActiveEndLine)
+ {
+   espec->DisplayRect.y = ActiveFirstLine << espec->InterlaceOn;
+   espec->DisplayRect.h = (ActiveEndLine - ActiveFirstLine) << espec->InterlaceOn;
+   SetActiveFrameWidth();
+ }
+
+ /* SMPC draws the crosshair after this, using field-line coordinates. */
+ if(MDFNGameInfo)
+  MDFNGameInfo->mouse_offs_y = espec->DisplayRect.y >> espec->InterlaceOn;
+
  espec = NULL;
 }
 
@@ -5734,14 +5799,24 @@ struct VDP2Rend_LIB* VDP2REND_GetLIB(unsigned line)
  return &LIB[line & 0xFF];
 }
 
-void VDP2REND_DrawLine(const int vdp2_line, const uint32_t crt_line, const bool field)
+void VDP2REND_DrawLine(const int vdp2_line, const uint32_t crt_line, const bool field, const bool active)
 {
  const unsigned bwthresh = VisibleLines - 48;
 
- if(MDFN_LIKELY(crt_line < VisibleLines))
+ /* A change to 240 lines can follow the 224-line mode's top border.
+    The surface has room for those trailing active rows too. */
+ if(MDFN_LIKELY(crt_line < VisibleLines) ||
+    (active && ActiveArea && crt_line < ((unsigned)espec->surface->h >> espec->InterlaceOn)))
  {
   const bool progressive = (ProducerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE && espec->InterlaceOn);
   const unsigned queued_lines = progressive ? 2U : 1U;
+
+  if(active && ActiveArea)
+  {
+   if(!ActiveEndLine)
+    ActiveFirstLine = crt_line;
+   ActiveEndLine = crt_line + 1;
+  }
 
   Prod.DrawPushLocal += queued_lines;
   VDP2_ATOMIC_STORE_REL(DrawPushCount, Prod.DrawPushLocal);

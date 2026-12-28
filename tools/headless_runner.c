@@ -20,9 +20,11 @@
 **   RUNNER_HASH_SECTIONS=1  also hash each savestate section by name, to
 **                           see which subsystem diverged first.
 **   RUNNER_DUMP=file.ppm    write every frame to file.ppm (last one wins).
+**   RUNNER_LIGHTGUN=1       attach a Virtua Gun to port 0, aimed at the center.
 **   RUNNER_FRAME_HASH=1     print an FNV-1a hash of every pushed frame's
 **                           pixels (a dupe prints "dupe"), to compare the
 **                           picture between configurations.
+**   RUNNER_GEOMETRY=1       log each SET_GEOMETRY with its frame number.
 **   RUNNER_LEND=N           answer GET_CURRENT_SOFTWARE_FRAMEBUFFER on
 **                           every Nth frame with a buffer the exact size
 **                           asked for, inside canary bands, and check
@@ -92,6 +94,7 @@ static int  vars_updated;
 static long set_at_frame = -1; static char* set_at_k; static char* set_at_v;
 static retro_log_printf_t logcb;
 static int quiet = 1;
+static int trace_geometry;
 
 /* RUNNER_LEND: the frame buffer lent this frame, with canary bands on
  * both sides. The push must hand it back untouched outside the window. */
@@ -173,6 +176,13 @@ static bool env_cb(unsigned cmd, void* data)
    *(bool*)data = true; return true;
   case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
    *(unsigned*)data = 2; return true;
+  case RETRO_ENVIRONMENT_SET_GEOMETRY:
+   if(trace_geometry)
+   {
+    const struct retro_game_geometry* g = (const struct retro_game_geometry*)data;
+    printf("geometry %6lu %ux%u %.6f\n", frames_run, g->base_width, g->base_height, g->aspect_ratio);
+   }
+   return true;
   case RETRO_ENVIRONMENT_SET_VARIABLES:
   case RETRO_ENVIRONMENT_SET_CORE_OPTIONS:
   case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2:
@@ -180,7 +190,6 @@ static bool env_cb(unsigned cmd, void* data)
   case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:
   case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
   case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
-  case RETRO_ENVIRONMENT_SET_GEOMETRY:
   case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
   case RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS:
   case RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO:
@@ -278,8 +287,8 @@ static struct { long from, len; unsigned id; } holds[64]; static int nholds;
 static int16_t input_state_cb(unsigned port, unsigned dev, unsigned idx, unsigned id)
 {
  int16_t mask = 0; int k;
- (void)dev;(void)idx;
- if(port) return 0;
+ (void)idx;
+ if(port || dev == RETRO_DEVICE_LIGHTGUN) return 0;
  if(press_frame >= 0 && (long)frames_run >= press_frame && (long)frames_run < press_frame + 10)
   mask |= (int16_t)(1 << press_id);
  for(k = 0; k < nholds; k++)
@@ -296,6 +305,7 @@ typedef void (*retro_set_audio_sample_t)(retro_audio_sample_t);
 typedef void (*retro_set_audio_sample_batch_t)(retro_audio_sample_batch_t);
 typedef void (*retro_set_input_poll_t)(retro_input_poll_t);
 typedef void (*retro_set_input_state_t)(retro_input_state_t);
+typedef void (*retro_set_controller_port_device_t)(unsigned, unsigned);
 typedef void (*retro_init_t)(void);
 typedef void (*retro_deinit_t)(void);
 typedef bool (*retro_load_game_t)(const struct retro_game_info*);
@@ -344,6 +354,7 @@ int main(int argc, char** argv)
  }
  if(getenv("RUNNER_VERBOSE")) quiet = 0;
  if(getenv("RUNNER_SYSDIR")) sysdir = getenv("RUNNER_SYSDIR");
+ trace_geometry = getenv("RUNNER_GEOMETRY") != NULL;
 #if defined(_WIN32)
  if(!getenv("RUNNER_SYSDIR")) sysdir = "Z:\\home\\claude\\sys";
 #endif
@@ -391,6 +402,11 @@ int main(int argc, char** argv)
  p_retro_init();
  memset(&gi, 0, sizeof gi); gi.path = argv[2];
  if(!p_retro_load_game(&gi)) { fprintf(stderr, "load_game failed\n"); return 2; }
+ if(getenv("RUNNER_LIGHTGUN"))
+ {
+  SYM(retro_set_controller_port_device)
+  p_retro_set_controller_port_device(0, RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 1));
+ }
  p_retro_get_system_av_info(&av);
  if(getenv("RUNNER_WAV") && (wav_f = fopen(getenv("RUNNER_WAV"), "wb")))
   wav_header(wav_f, (unsigned)(av.timing.sample_rate + 0.5), 0);

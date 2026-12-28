@@ -44,6 +44,7 @@ void VDP2REND_StartFrame(struct EmulateSpecStruct* espec, const bool clock28m, c
 void VDP2REND_EndFrame(void);
 void VDP2REND_Reset(bool powering_up) MDFN_COLD;
 void VDP2REND_SetDeinterlaceMode(unsigned mode) MDFN_COLD;
+void VDP2REND_SetActiveArea(bool active);
 
 /* Array reference parameters (uint16_t (&rr)[0x100] etc.) replaced
  * with plain pointers: the body indexes rr[i] (works with the
@@ -105,7 +106,7 @@ extern "C" {
 #endif
 
 struct VDP2Rend_LIB* VDP2REND_GetLIB(unsigned line);
-void VDP2REND_DrawLine(int vdp2_line, const uint32_t crt_line, const bool field);
+void VDP2REND_DrawLine(int vdp2_line, const uint32_t crt_line, const bool field, const bool active);
 
 void VDP2REND_Write8_DB(uint32_t A, uint16_t DB) MDFN_HOT;
 void VDP2REND_Write16_DB(uint32_t A, uint16_t DB) MDFN_HOT;

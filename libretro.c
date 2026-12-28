@@ -42,7 +42,7 @@
 #include "mednafen/ss/smpc.h"
 #include "mednafen/ss/stvio.h"
 #include "mednafen/ss/vdp1.h"
-#include "mednafen/ss/vdp2_deinterlace.h"
+#include "mednafen/ss/vdp2_render.h"
 /* vdp2.h's one entry point used here is forward-declared below
  * to keep this TU's include surface light -- vdp2.h would
  * transitively pull in ss.h's full event-system surface for a
@@ -103,7 +103,10 @@ static unsigned cur_width = 0;
 static unsigned cur_height = 0;
 static unsigned game_width = 0;
 static unsigned game_height = 0;
+static unsigned game_first_line;
+static bool game_active_area;
 
+static bool active_area;
 static unsigned h_mask = 0;
 static unsigned first_sl = 0;
 static unsigned last_sl = 239;
@@ -607,6 +610,12 @@ static void check_variables(bool startup)
    {
       h_mask = atoi(var.value);
    }
+
+   var.key = "beetle_saturn_display_area";
+   var.value = NULL;
+   if (!environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var))
+      var.value = NULL;
+   active_area = var.value && !strcmp(var.value, "active");
 
    var.key = "beetle_saturn_initial_scanline";
    var.value = NULL;
@@ -1254,6 +1263,8 @@ bool retro_load_game(const struct retro_game_info *info)
    cur_height = 0;
    game_width = 0;
    game_height = 0;
+   game_first_line = 0;
+   game_active_area = false;
 
    struct retro_core_option_display option_display;
    option_display.visible = false;
@@ -1377,6 +1388,12 @@ static MDFN_Surface *acquire_lent_surface(unsigned linevisfirst)
 {
    struct retro_framebuffer fb;
 
+   /* Active scanout can change size on any frame. Render into the core's
+    * surface so even a game alternating modes every frame can present
+    * immediately, by passing a view into that surface. */
+   if (active_area || game_active_area)
+      return NULL;
+
    /* A frame that misses its loan's geometry is duped. */
    if (!surf || !environ_cb || !libretro_can_dupe || current_frame_is_sim)
       return NULL;
@@ -1413,12 +1430,35 @@ static MDFN_Surface *acquire_lent_surface(unsigned linevisfirst)
    return &lent_surf;
 }
 
+static void get_geometry(struct retro_game_geometry *geometry, bool pal,
+      unsigned width, unsigned height)
+{
+   geometry->base_width   = width;
+   geometry->base_height  = height;
+   geometry->max_width    = MEDNAFEN_CORE_GEOMETRY_MAX_W;
+   geometry->max_height   = MEDNAFEN_CORE_GEOMETRY_MAX_H;
+   if (active_area)
+      geometry->aspect_ratio = 4.0f / 3.0f;
+   else
+   {
+      float ar = 352.0f / (pal ? 256.0f : 240.0f);
+      ar *= 6.0f / 7.0f;
+      ar *= (pal ? 288.0f : 240.0f) / height;
+      ar /= 352.0f / (352 - h_mask);
+      geometry->aspect_ratio = ar;
+   }
+}
+
 void retro_run(void)
 {
    bool updated = false;
    bool hires_h_mode;
    unsigned overscan_mask;
    unsigned linevisfirst, linevislast;
+   unsigned field_height;
+   unsigned width_row = 0;
+   unsigned frame_width;
+   unsigned crop_width;
    // width/height/game_width/game_height are file-scope statics now;
    // see comment near their declaration. The previous function-local
    // statics persisted across retro_unload_game / retro_load_game and
@@ -1477,12 +1517,21 @@ void retro_run(void)
    spec.surface = frame_surf;
    spec.LineWidths = rects;
    spec.SoundBufSize = 0;
+   VDP2REND_SetActiveArea(active_area);
 
    EmulateSpecStruct *espec = (EmulateSpecStruct*)&spec;
 
    link_sci_frame_begin();
    Emulate(espec);
    link_sci_frame_end();
+
+   field_height = linevislast + 1 - linevisfirst;
+   if (active_area)
+   {
+      linevisfirst = spec.DisplayRect.y >> spec.InterlaceOn;
+      field_height = spec.DisplayRect.h >> spec.InterlaceOn;
+      width_row = spec.DisplayRect.y + (spec.InterlaceOn && spec.InterlaceField);
+   }
 
    /* Before the deinterlacer clears it: next frame's lend decision. */
    last_frame_interlaced = spec.InterlaceOn;
@@ -1499,7 +1548,10 @@ void retro_run(void)
     * with the deinterlacer started fresh. */
    if (spec.InterlaceOn && last_frame_settled)
    {
-      if (!PrevInterlaced)
+       if (!PrevInterlaced || active_area != game_active_area ||
+          (active_area && (linevisfirst != game_first_line ||
+                           rects[width_row] != (int32_t)game_width ||
+                           field_height != (game_height >> PrevInterlaced))))
          Deinterlacer_ClearState(&deint);
 
       Deinterlacer_Process(&deint, spec.surface, &spec.DisplayRect, spec.LineWidths, spec.InterlaceField);
@@ -1527,35 +1579,27 @@ void retro_run(void)
    const uint32_t *pix = surf->pixels;
    size_t pitch        = FB_WIDTH * sizeof(uint32_t);
 
-   hires_h_mode  = (rects[0] == 704) ? true : false;
-   overscan_mask = (h_mask >> 1) << hires_h_mode;
-   cur_width     = rects[0] - (h_mask << hires_h_mode);
-   cur_height    = (linevislast + 1 - linevisfirst) << PrevInterlaced;
+   frame_width   = rects[width_row];
+   hires_h_mode  = frame_width == 704;
+   crop_width    = active_area ? 0 : h_mask << hires_h_mode;
+   overscan_mask = crop_width ? (h_mask >> 1) << hires_h_mode : 0;
+   cur_width     = frame_width - crop_width;
+   cur_height    = field_height << PrevInterlaced;
 
-   if (cur_width != game_width || cur_height != game_height)
+   if (cur_width != game_width || cur_height != game_height || active_area != game_active_area)
    {
-      struct retro_system_av_info av_info;
+      struct retro_game_geometry geometry;
 
-      // Change frontend resolution using base width/height (+ overscan adjustments).
-      // This avoids inconsistent frame scales when game switches between interlaced and non-interlaced modes.
-      av_info.geometry.base_width    = 352 - h_mask;
-      av_info.geometry.base_height   = linevislast + 1 - linevisfirst;
-      av_info.geometry.max_width     = MEDNAFEN_CORE_GEOMETRY_MAX_W;
-      av_info.geometry.max_height    = MEDNAFEN_CORE_GEOMETRY_MAX_H;
-      av_info.geometry.aspect_ratio  = 352.0f / ((is_pal) ? 256.0f : 240.0f);
-      av_info.geometry.aspect_ratio *= 6.0f / 7.0f;
-
-      /* Corrections for croppings */
-      av_info.geometry.aspect_ratio *= ((is_pal) ? 288.0f : 240.0f) / av_info.geometry.base_height;
-      av_info.geometry.aspect_ratio /= 352.0f / (352 - h_mask);
-
-      environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &av_info);
-
+      get_geometry(&geometry, is_pal, active_area ? cur_width : 352 - h_mask,
+            active_area ? cur_height : field_height);
+      environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
       game_width  = cur_width;
       game_height = cur_height;
-
-      input_set_geometry(cur_width, cur_height);
    }
+   game_active_area = active_area;
+   game_first_line = linevisfirst;
+   input_set_geometry(active_area ? field_height : cur_height,
+         active_area ? (int)linevisfirst : (int)cur_height - 240);
 
    if (lent)
    {
@@ -1680,29 +1724,15 @@ void retro_get_system_info(struct retro_system_info *info)
 void retro_get_system_av_info(struct retro_system_av_info *info)
 {
    const bool pal_region = (retro_get_region() == RETRO_REGION_PAL);
+   const unsigned field_height = pal_region ? last_sl_pal + 1 - first_sl_pal
+                                            : last_sl + 1 - first_sl;
 
    memset(info, 0, sizeof(*info));
    info->timing.sample_rate    = 44100;
 
-   // Report the same base geometry that retro_run's SET_GEOMETRY will
-   // converge on, instead of the old 320x240. The frontend uses these
-   // initial values for window sizing, aspect ratio, the first
-   // screenshot, etc., before SET_GEOMETRY is observed. Matching them
-   // to retro_run's runtime values avoids one-frame flashes of wrong
-   // aspect / scale at game start.
-   info->geometry.base_width   = 352 - h_mask;
-   info->geometry.base_height  = pal_region
-      ? (last_sl_pal + 1 - first_sl_pal)
-      : (last_sl     + 1 - first_sl);
-   info->geometry.max_width    = MEDNAFEN_CORE_GEOMETRY_MAX_W;
-   info->geometry.max_height   = MEDNAFEN_CORE_GEOMETRY_MAX_H;
-   {
-      float ar = 352.0f / (pal_region ? 256.0f : 240.0f);
-      ar *= 6.0f / 7.0f;
-      ar *= (pal_region ? 288.0f : 240.0f) / (float)info->geometry.base_height;
-      ar /= 352.0f / (352 - h_mask);
-      info->geometry.aspect_ratio = ar;
-   }
+   /* Until a frame is scanned out, use the VDP2's reset height. */
+   get_geometry(&info->geometry, pal_region, active_area ? 320 : 352 - h_mask,
+         active_area ? 224 : field_height);
 
    if (pal_region)
       info->timing.fps            = 49.92012779552716;

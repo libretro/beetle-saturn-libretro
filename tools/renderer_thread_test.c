@@ -74,7 +74,7 @@ int main(void)
          {
             unsigned line;
             VDP2REND_StartFrame(&spec, false, -1);
-            for (line = 0; line < 240; line++) VDP2REND_DrawLine(line, line, false);
+            for (line = 0; line < 240; line++) VDP2REND_DrawLine(line, line, false, true);
             VDP2REND_EndFrame();
             if (VDP2_ATOMIC_LOAD_ACQ(DrawFinishCount) != Prod.DrawPushLocal) return 7;
          }
