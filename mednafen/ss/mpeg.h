@@ -315,8 +315,9 @@ enum
    SET_VIDEO_EFFECTS fields.  SBL CDC_MPITP_* / CDC_MPTRP_* /
    CDC_MPSOFT_*.  Interpolation and soften are per-axis switches; the
    transparent-bit field is a luminance key with the threshold in its
-   low two bits; mosaic is a per-axis ratio.  Bit 7 leaves a
-   setting alone, except in a mosaic byte, where only MPEG_NOCHG8 does.
+   low two bits; mosaic is an exponent per axis, N for blocks of 2^N
+   pixels.  Bit 7 leaves a setting alone, except in a mosaic byte, where
+   only MPEG_NOCHG8 does.
 */
 enum
 {
@@ -331,6 +332,8 @@ enum
  MPEG_TRP_256 = 0x03, /* key below luma 256    */
  MPEG_TRP_MASK = 0x03,
  MPEG_TRP_MAG = 0x04, /* enlarge the keyed region */
+
+ MPEG_MOZ_MAX = 10, /* 1024 pixel blocks, larger values count as this */
 
  MPEG_SOFT_ON = 0x01, /* soften along this axis */
 
@@ -642,7 +645,7 @@ typedef struct
  /* SET_VIDEO_EFFECTS */
  uint8_t  itp;          /* interpolation switches, MPEG_ITP_*     */
  uint8_t  trp;          /* luminance key, MPEG_TRP_*              */
- uint8_t  moz_h, moz_v; /* mosaic ratio per axis, 0 = off         */
+ uint8_t  moz_h, moz_v; /* mosaic exponent per axis, 0 = off      */
  uint8_t  soft_h, soft_v; /* soften switches, MPEG_SOFT_*         */
 } MPEG_DisplayState;
 
@@ -728,6 +731,12 @@ static INLINE int32_t MPEG_RatScale(uint16_t rat, int32_t dist)
    return (int32_t)(((int64_t)dist * den) / num);
 }
 
+/* Side of a mosaic block in pixels, for a moz_h or moz_v. */
+static INLINE int32_t MPEG_MozSize(uint8_t moz)
+{
+   return (int32_t)1 << ((moz < MPEG_MOZ_MAX) ? moz : MPEG_MOZ_MAX);
+}
+
 static INLINE bool MPEG_MapRow(const MPEG_DisplayState *ds,
                                unsigned line, uint32_t fh, int32_t *sy)
 {
@@ -745,13 +754,11 @@ static INLINE bool MPEG_MapRow(const MPEG_DisplayState *ds,
      + (int32_t)ds->ofs_y;
 
    /* Mosaic quantises the source coordinate before sampling, so a block
-      takes the colour of its top-left source pixel.  The field is SBL's
-      "ratio" per axis; 0 is off and N selects an N+1 pixel block, the
-      encoding VDP2's own MZCTL uses.  Quantise before the range test,
-      not after: a block whose origin is off the top of the picture has
-      nothing to sample. */
+      takes the colour of its top-left source pixel.  Quantise before the
+      range test, not after: a block whose origin is off the top of the
+      picture has nothing to sample. */
    if(ds->moz_v)
-      y -= y % (int32_t)(ds->moz_v + 1);
+      y -= y % MPEG_MozSize(ds->moz_v);
 
    if(y < 0 || (uint32_t)y >= fh)
       return false;
@@ -772,7 +779,7 @@ static INLINE bool MPEG_MapCol(const MPEG_DisplayState *ds,
      + (int32_t)ds->ofs_x;
 
    if(ds->moz_h)
-      v -= v % (int32_t)(ds->moz_h + 1);
+      v -= v % MPEG_MozSize(ds->moz_h);
 
    if(v < 0 || (uint32_t)v >= fw)
       return false;
