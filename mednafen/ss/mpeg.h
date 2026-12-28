@@ -285,14 +285,14 @@ enum
 
 /*
    SET_DECMETHOD's audio mute field, CR1's low byte.  SBL CDC_MPMUT_*.
-   The default value has its own bit rather than being zero, so a caller
-   that wants no muting sets 0x04 rather than clearing everything.
+   Bit 2 is a fixed bit that software always sets, whether it mutes or
+   not: 0x04 plays both channels and 0x07 mutes both.
 */
 enum
 {
- MPEG_MUT_R   = 0x01, /* mute the right channel */
- MPEG_MUT_L   = 0x02, /* mute the left channel  */
- MPEG_MUT_DFL = 0x04  /* default: do not mute   */
+ MPEG_MUT_R   = 0x01, /* mute the right channel    */
+ MPEG_MUT_L   = 0x02, /* mute the left channel     */
+ MPEG_MUT_DFL = 0x04  /* always set, mutes nothing */
 };
 
 /*

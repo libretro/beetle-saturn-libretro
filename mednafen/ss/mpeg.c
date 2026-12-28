@@ -2383,13 +2383,10 @@ static void ARing_Commit(uint32_t frames, uint32_t channels)
 
 /* Mute is live rather than baked in on the way to the ring, so a title
    toggling it hears the change immediately instead of after whatever is
-   already buffered has drained.  The default value has its own bit, so
-   check that before the per-channel ones. */
+   already buffered has drained.  Software sets MPEG_MUT_DFL whether it
+   mutes or not, so only the channel bits count. */
 static INLINE void ApplyMute(int16_t *l, int16_t *r)
 {
-   if(AudioMute & MPEG_MUT_DFL)
-      return;
-
    if(AudioMute & MPEG_MUT_L)
       *l = 0;
 
