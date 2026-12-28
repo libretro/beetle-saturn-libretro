@@ -230,10 +230,24 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "enabled"
    },
    {
+      "beetle_saturn_display_area",
+      "Display Area",
+      NULL,
+      "Fixed Scanlines uses manual framing: set the first and last scanlines and the Horizontal Overscan Mask. Active Area frames the picture automatically: it follows the game's active width and height, ignores all manual crop settings, and presents at 4:3. For the same display size as the resolution changes, select Core Provided aspect ratio and turn off Integer Scaling in RetroArch.",
+      NULL,
+      "video",
+      {
+         { "fixed",  "Fixed Scanlines" },
+         { "active", "Active Area" },
+         { NULL, NULL },
+      },
+      "fixed"
+   },
+   {
       "beetle_saturn_initial_scanline",
       "Initial Scanline",
       NULL,
-      "Adjust the first displayed scanline in NTSC mode.",
+      "Adjust the first displayed scanline in NTSC mode. Applies only with Fixed Scanlines.",
       NULL,
       "video",
       {
@@ -286,7 +300,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "beetle_saturn_last_scanline",
       "Last Scanline",
       NULL,
-      "Adjust the last displayed scanline in NTSC mode.",
+      "Adjust the last displayed scanline in NTSC mode. Applies only with Fixed Scanlines.",
       NULL,
       "video",
       {
@@ -328,7 +342,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "beetle_saturn_initial_scanline_pal",
       "Initial Scanline (PAL)",
       NULL,
-      "Adjust the first displayed scanline in PAL mode.",
+      "Adjust the first displayed scanline in PAL mode. Applies only with Fixed Scanlines.",
       NULL,
       "video",
       {
@@ -401,7 +415,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "beetle_saturn_last_scanline_pal",
       "Last Scanline (PAL)",
       NULL,
-      "Adjust the last displayed scanline in PAL mode.",
+      "Adjust the last displayed scanline in PAL mode. Applies only with Fixed Scanlines.",
       NULL,
       "video",
       {
@@ -471,7 +485,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "beetle_saturn_horizontal_overscan",
       "Horizontal Overscan Mask",
       NULL,
-      "Reduce horizontal width.",
+      "Trim the left and right edges equally. Applies only with Fixed Scanlines.",
       NULL,
       "video",
       {

@@ -84,6 +84,10 @@ ever edited in this core.
   without its ROM and with the file cut short, and the 2 MiB King of
   Fighters '95 ROM must each read as they should. Any change to cart.c,
   cart/rom.c or a cart's ID runs it.
+- `python3 tools/vdp2_active_test.py CORE` - geometry and visible
+  pixels as VDP2 switches width and moves between 224p, 240p,
+  PAL 256p and 480i. Uses a synthetic BIOS and checks fixed-area
+  presentation as well.
 - `sh tools/sched_exactness_test.sh GAME [FRAMES]` - the exact
   shortcuts: in ss.c the idle DMA polls and the sound event outside the
   event list, in scsp.inc the silent-slot path, in sh7095.inc the FRC

@@ -1,5 +1,5 @@
-/* Checks that the gun and pointer code gets the same height at 2x as at native
- * resolution. This includes the implementation to run it on frames of any
+/* Checks that the gun and pointer code gets the same height and first line at
+ * 2x as at native resolution. This includes the implementation to run it on frames of any
  * shape. Link the other core objects, excluding libretro.o. */
 #define Emulate test_emulate
 #define input_set_geometry test_set_geometry
@@ -10,11 +10,12 @@ enum { FRAMES = 8 };
 
 static bool interlaced;
 static unsigned height;
+static int first_line;
 
-void test_set_geometry(unsigned width, unsigned h)
+void test_set_geometry(unsigned h, int y_offset)
 {
-   (void)width;
-   height = h;
+   height     = h;
+   first_line = y_offset;
 }
 
 /* Returns a 352 wide frame with the shape that VDP2REND_StartFrame() gives it. */
@@ -66,7 +67,7 @@ static int16_t test_state(unsigned port, unsigned device, unsigned index, unsign
    return 0;
 }
 
-static void run_frames(bool upscale, unsigned *heights)
+static void run_frames(bool upscale, unsigned *heights, int *first_lines)
 {
    static const bool interlace[FRAMES] = { false, false, true, true, true, false, false, true };
    unsigned i;
@@ -78,13 +79,15 @@ static void run_frames(bool upscale, unsigned *heights)
    {
       interlaced = interlace[i];
       retro_run();
-      heights[i] = height;
+      heights[i]     = height;
+      first_lines[i] = first_line;
    }
 }
 
 int main(void)
 {
    unsigned native[FRAMES], up[FRAMES];
+   int native_first[FRAMES], up_first[FRAMES];
 
    environ_cb = test_environ;
    video_cb = test_video;
@@ -98,8 +101,8 @@ int main(void)
    Deinterlacer_Init(&deint);
 #endif
 
-   run_frames(false, native);
-   run_frames(true, up);
+   run_frames(false, native, native_first);
+   run_frames(true, up, up_first);
    MDFN_Surface_Delete(surf);
 
 #ifdef NEED_DEINTERLACER
@@ -109,9 +112,9 @@ int main(void)
       return 1;
    }
 #endif
-   if (memcmp(native, up, sizeof(native)))
+   if (memcmp(native, up, sizeof(native)) || memcmp(native_first, up_first, sizeof(native_first)))
    {
-      fprintf(stderr, "libretro_geometry_test: the height at 2x is not the native one\n");
+      fprintf(stderr, "libretro_geometry_test: the height or first line at 2x is not the native one\n");
       return 1;
    }
    printf("Gun and pointer height at 2x PASS\n");

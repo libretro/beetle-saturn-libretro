@@ -37,7 +37,7 @@ static void draw(int field)
    spec.surface = surface;
    spec.LineWidths = widths;
    VDP2REND_StartFrame(&spec, false, field);
-   VDP2REND_DrawLine(0, 0, field > 0);
+   VDP2REND_DrawLine(0, 0, field > 0, true);
    VDP2REND_EndFrame();
 }
 
@@ -145,7 +145,7 @@ static void draw_lines(unsigned lines)
    spec.LineWidths = widths;
    VDP2REND_StartFrame(&spec, false, -1);
    for (line = 0; line < lines; line++)
-      VDP2REND_DrawLine((int)line, line, false);
+      VDP2REND_DrawLine((int)line, line, false, true);
    VDP2REND_EndFrame();
 }
 

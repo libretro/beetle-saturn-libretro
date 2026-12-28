@@ -33,8 +33,8 @@ static int trigger_deadzone			= 0;
 static const int TRIGGER_MAX			= 0xFFFF;
 static int32_t mouse_sensitivity_q16		= (1 << 16); /* 1.0 in Q16 */
 
-static unsigned geometry_width			= 0;
 static unsigned geometry_height			= 0;
+static int geometry_y_offset;
 
 // Pointer/touchscreen state, per-player. Previously these were single
 // globals shared across all players, which broke multi-player gun setups
@@ -777,10 +777,10 @@ void input_init(void)
 	}
 }
 
-void input_set_geometry(unsigned width, unsigned height)
+void input_set_geometry(unsigned height, int y_offset)
 {
-	geometry_width = width;
 	geometry_height = height;
+	geometry_y_offset = y_offset;
 }
 
 void input_set_deadzone_stick( int percent )
@@ -1313,7 +1313,7 @@ void input_update_with_bitmasks( retro_input_state_t input_state_cb )
 
 					const int scale_x  = 21472;
 					const int scale_y  = geometry_height;
-					const int offset_y = geometry_height - 240;
+					const int offset_y = geometry_y_offset;
 
 					int is_offscreen   = 0;
 
@@ -1402,7 +1402,7 @@ void input_update_with_bitmasks( retro_input_state_t input_state_cb )
 
 						const int scale_x = 21472;
 						const int scale_y = geometry_height;
-						const int offset_y = geometry_height - 240;
+						const int offset_y = geometry_y_offset;
 
 						shot_type = 0x1; // on-screen shot
 
@@ -1844,7 +1844,7 @@ void input_update( retro_input_state_t input_state_cb )
 					int gun_x_raw, gun_y_raw;
 					const int scale_x = 21472;
 					const int scale_y = geometry_height;
-					const int offset_y = geometry_height - 240;
+					const int offset_y = geometry_y_offset;
 					int is_offscreen = 0;
 					int touch_count;
 
@@ -1938,7 +1938,7 @@ void input_update( retro_input_state_t input_state_cb )
 
 						const int scale_x = 21472;
 						const int scale_y = geometry_height;
-						const int offset_y = geometry_height - 240;
+						const int offset_y = geometry_y_offset;
 
 						shot_type = 0x1; // on-screen shot
 
