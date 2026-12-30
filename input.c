@@ -1,6 +1,7 @@
 
 #include "libretro.h"
 #include "libretro_settings.h"
+#include "input_mission.h"
 #include "mednafen/mednafen-types.h"
 /* log_cb is the only symbol this TU uses from mednafen/git.h.
  * Forward-declare directly so this TU's include surface stays
@@ -1192,7 +1193,6 @@ void input_update_with_bitmasks( retro_input_state_t input_state_cb )
 				int analog_x, analog_y;
 				int throttle_real;
 				int16_t throttle;
-				uint16_t right, left, down, up, th_up, th_dn;
 
 				//
 				// -- mission stick buttons
@@ -1254,27 +1254,8 @@ void input_update_with_bitmasks( retro_input_state_t input_state_cb )
 				//
 				// -- format input data
 
-				// Convert analog values into direction values.
-				right = analog_x > 0 ?  analog_x : 0;
-				left  = analog_x < 0 ? -analog_x : 0;
-				down  = analog_y > 0 ?  analog_y : 0;
-				up    = analog_y < 0 ? -analog_y : 0;
-				th_up = throttle > 0 ?  throttle : 0;
-				th_dn = throttle < 0 ? -throttle : 0;
-
 				p_input->u8[0x2] = 0; // todo: auto-fire controls.
-				p_input->u8[0x3] = ((left  >> 0) & 0xff);
-				p_input->u8[0x4] = ((left  >> 8) & 0xff);
-				p_input->u8[0x5] = ((right >> 0) & 0xff);
-				p_input->u8[0x6] = ((right >> 8) & 0xff);
-				p_input->u8[0x7] = ((up    >> 0) & 0xff);
-				p_input->u8[0x8] = ((up    >> 8) & 0xff);
-				p_input->u8[0x9] = ((down  >> 0) & 0xff);
-				p_input->u8[0xa] = ((down  >> 8) & 0xff);
-				p_input->u8[0xb] = ((th_up >> 0) & 0xff);
-				p_input->u8[0xc] = ((th_up >> 8) & 0xff);
-				p_input->u8[0xd] = ((th_dn >> 0) & 0xff);
-				p_input->u8[0xe] = ((th_dn >> 8) & 0xff);
+				mission_put_stick( p_input->u8, 0, analog_x, analog_y, throttle );
 			}
 
 			break;
@@ -1285,8 +1266,6 @@ void input_update_with_bitmasks( retro_input_state_t input_state_cb )
 				int i;
 				int analog1_x, analog1_y;
 				int analog2_x, analog2_y;
-				uint16_t right1, left1, down1, up1;
-				uint16_t right2, left2, down2, up2;
 
 				//
 				// -- mission stick buttons
@@ -1312,44 +1291,9 @@ void input_update_with_bitmasks( retro_input_state_t input_state_cb )
 				//
 				// -- format input data
 
-				// Convert analog values into direction values.
-				right1 = analog1_x > 0 ?  analog1_x : 0;
-				left1  = analog1_x < 0 ? -analog1_x : 0;
-				down1  = analog1_y > 0 ?  analog1_y : 0;
-				up1    = analog1_y < 0 ? -analog1_y : 0;
-
-				right2 = analog2_x > 0 ?  analog2_x : 0;
-				left2  = analog2_x < 0 ? -analog2_x : 0;
-				down2  = analog2_y > 0 ?  analog2_y : 0;
-				up2    = analog2_y < 0 ? -analog2_y : 0;
-
-				p_input->u8[ 0x2] = 0; // todo: auto-fire controls.
-
-				p_input->u8[ 0x3] = ((left1  >> 0) & 0xff);
-				p_input->u8[ 0x4] = ((left1  >> 8) & 0xff);
-				p_input->u8[ 0x5] = ((right1 >> 0) & 0xff);
-				p_input->u8[ 0x6] = ((right1 >> 8) & 0xff);
-				p_input->u8[ 0x7] = ((up1    >> 0) & 0xff);
-				p_input->u8[ 0x8] = ((up1    >> 8) & 0xff);
-				p_input->u8[ 0x9] = ((down1  >> 0) & 0xff);
-				p_input->u8[ 0xa] = ((down1  >> 8) & 0xff);
-				p_input->u8[ 0xb] = 0; // todo: throttle1
-				p_input->u8[ 0xc] = 0;
-				p_input->u8[ 0xd] = 0;
-				p_input->u8[ 0xe] = 0;
-
-				p_input->u8[ 0xf] = ((left2  >> 0) & 0xff);
-				p_input->u8[0x10] = ((left2  >> 8) & 0xff);
-				p_input->u8[0x11] = ((right2 >> 0) & 0xff);
-				p_input->u8[0x12] = ((right2 >> 8) & 0xff);
-				p_input->u8[0x13] = ((up2    >> 0) & 0xff);
-				p_input->u8[0x14] = ((up2    >> 8) & 0xff);
-				p_input->u8[0x15] = ((down2  >> 0) & 0xff);
-				p_input->u8[0x16] = ((down2  >> 8) & 0xff);
-				p_input->u8[0x17] = 0; // todo: throttle2
-				p_input->u8[0x18] = 0;
-				p_input->u8[0x19] = 0;
-				p_input->u8[0x1a] = 0;
+				p_input->u8[0x2] = 0; // todo: auto-fire controls.
+				mission_put_stick( p_input->u8, 0, analog1_x, analog1_y, 0 ); // todo: throttles
+				mission_put_stick( p_input->u8, 1, analog2_x, analog2_y, 0 );
 			}
 
 			break;
@@ -1781,7 +1725,6 @@ void input_update( retro_input_state_t input_state_cb )
 				int analog_x, analog_y;
 				int throttle_real;
 				int16_t throttle;
-				uint16_t right, left, down, up, th_up, th_dn;
 
 				//
 				// -- mission stick buttons
@@ -1851,27 +1794,8 @@ void input_update( retro_input_state_t input_state_cb )
 				//
 				// -- format input data
 
-				// Convert analog values into direction values.
-				right = analog_x > 0 ?  analog_x : 0;
-				left  = analog_x < 0 ? -analog_x : 0;
-				down  = analog_y > 0 ?  analog_y : 0;
-				up    = analog_y < 0 ? -analog_y : 0;
-				th_up = throttle > 0 ?  throttle : 0;
-				th_dn = throttle < 0 ? -throttle : 0;
-
 				p_input->u8[0x2] = 0; // todo: auto-fire controls.
-				p_input->u8[0x3] = ((left  >> 0) & 0xff);
-				p_input->u8[0x4] = ((left  >> 8) & 0xff);
-				p_input->u8[0x5] = ((right >> 0) & 0xff);
-				p_input->u8[0x6] = ((right >> 8) & 0xff);
-				p_input->u8[0x7] = ((up    >> 0) & 0xff);
-				p_input->u8[0x8] = ((up    >> 8) & 0xff);
-				p_input->u8[0x9] = ((down  >> 0) & 0xff);
-				p_input->u8[0xa] = ((down  >> 8) & 0xff);
-				p_input->u8[0xb] = ((th_up >> 0) & 0xff);
-				p_input->u8[0xc] = ((th_up >> 8) & 0xff);
-				p_input->u8[0xd] = ((th_dn >> 0) & 0xff);
-				p_input->u8[0xe] = ((th_dn >> 8) & 0xff);
+				mission_put_stick( p_input->u8, 0, analog_x, analog_y, throttle );
 			}
 
 			break;
@@ -1882,8 +1806,6 @@ void input_update( retro_input_state_t input_state_cb )
 				int i;
 				int analog1_x, analog1_y;
 				int analog2_x, analog2_y;
-				uint16_t right1, left1, down1, up1;
-				uint16_t right2, left2, down2, up2;
 
 				//
 				// -- mission stick buttons
@@ -1906,44 +1828,9 @@ void input_update( retro_input_state_t input_state_cb )
 				//
 				// -- format input data
 
-				// Convert analog values into direction values.
-				right1 = analog1_x > 0 ?  analog1_x : 0;
-				left1  = analog1_x < 0 ? -analog1_x : 0;
-				down1  = analog1_y > 0 ?  analog1_y : 0;
-				up1    = analog1_y < 0 ? -analog1_y : 0;
-
-				right2 = analog2_x > 0 ?  analog2_x : 0;
-				left2  = analog2_x < 0 ? -analog2_x : 0;
-				down2  = analog2_y > 0 ?  analog2_y : 0;
-				up2    = analog2_y < 0 ? -analog2_y : 0;
-
-				p_input->u8[ 0x2] = 0; // todo: auto-fire controls.
-
-				p_input->u8[ 0x3] = ((left1  >> 0) & 0xff);
-				p_input->u8[ 0x4] = ((left1  >> 8) & 0xff);
-				p_input->u8[ 0x5] = ((right1 >> 0) & 0xff);
-				p_input->u8[ 0x6] = ((right1 >> 8) & 0xff);
-				p_input->u8[ 0x7] = ((up1    >> 0) & 0xff);
-				p_input->u8[ 0x8] = ((up1    >> 8) & 0xff);
-				p_input->u8[ 0x9] = ((down1  >> 0) & 0xff);
-				p_input->u8[ 0xa] = ((down1  >> 8) & 0xff);
-				p_input->u8[ 0xb] = 0; // todo: throttle1
-				p_input->u8[ 0xc] = 0;
-				p_input->u8[ 0xd] = 0;
-				p_input->u8[ 0xe] = 0;
-
-				p_input->u8[ 0xf] = ((left2  >> 0) & 0xff);
-				p_input->u8[0x10] = ((left2  >> 8) & 0xff);
-				p_input->u8[0x11] = ((right2 >> 0) & 0xff);
-				p_input->u8[0x12] = ((right2 >> 8) & 0xff);
-				p_input->u8[0x13] = ((up2    >> 0) & 0xff);
-				p_input->u8[0x14] = ((up2    >> 8) & 0xff);
-				p_input->u8[0x15] = ((down2  >> 0) & 0xff);
-				p_input->u8[0x16] = ((down2  >> 8) & 0xff);
-				p_input->u8[0x17] = 0; // todo: throttle2
-				p_input->u8[0x18] = 0;
-				p_input->u8[0x19] = 0;
-				p_input->u8[0x1a] = 0;
+				p_input->u8[0x2] = 0; // todo: auto-fire controls.
+				mission_put_stick( p_input->u8, 0, analog1_x, analog1_y, 0 ); // todo: throttles
+				mission_put_stick( p_input->u8, 1, analog2_x, analog2_y, 0 );
 			}
 
 			break;
