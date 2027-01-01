@@ -3498,6 +3498,28 @@ static void (*DrawRBG_ConstAB[2 /*bitmap enable*/][5 /*col mode*/][2 /*igntp*/][
 #define DOUBLEIZE_U64(ptr, orig_len) DOUBLEIZE_BODY(uint64_t, (ptr), (orig_len))
 #define DOUBLEIZE_U8(ptr,  orig_len) DOUBLEIZE_BODY(uint8_t,  (ptr), (orig_len))
 
+/* The sprite window has the shape of the sprites. If WinUp is set, the windows are
+ * applied after the 2x sprites are drawn, with their window bits. The native bits
+ * would cut a layer one dot wider than the 2x sprite in front of it covers. */
+static bool WinUp;
+static uint64_t WinUp_Layer[4 /* NBG */][704];
+
+static INLINE void ApplyLayerWin(const unsigned layer, uint64_t* buf)
+{
+ if(!WinUp)
+  ApplyWin(layer, buf);
+}
+
+/* layers: one bit for each WINLAYER_ drawn on the line. RBG1 uses NBG0's bit. */
+static void WinUp_Apply(const unsigned layers)
+{
+ for(unsigned n = 0; n <= WINLAYER_RBG0; n++)
+ {
+  if((layers >> n) & 1)
+   ApplyWin(n, (n == WINLAYER_RBG0) ? LB.rbg0 : (LB.nbg[n] + 8));
+ }
+}
+
 /* phased: buf is one of the 2x phases. On a 640 or 704 wide line, RBGUp_Finish
  * then combines the phases and applies the window. */
 static void RBGPP(const unsigned layer, uint64_t* buf, const unsigned rbg_w, const bool phased)
@@ -3522,7 +3544,7 @@ static void RBGPP(const unsigned layer, uint64_t* buf, const unsigned rbg_w, con
   DOUBLEIZE_U64(buf, rbg_w);
  }
 
- ApplyWin(layer, buf);
+ ApplyLayerWin(layer, buf);
 }
 
 /* Draws the line's rotation layers from the values that SetupRotVars set. RBG0
@@ -3758,7 +3780,7 @@ static void RBGUp_Finish(const unsigned rbg_w, const unsigned rows)
 
    /* Windows count the dots of the full width, so RBGPP could not apply them. */
    if(HRes & 0x2)
-    ApplyWin(n ? WINLAYER_NBG0 : WINLAYER_RBG0, d);
+    ApplyLayerWin(n ? WINLAYER_NBG0 : WINLAYER_RBG0, d);
   }
  }
 }
@@ -4865,7 +4887,7 @@ static bool NBGUp_Draw(const nbg_draw_fn draw, const unsigned n, const unsigned 
 
    CurXScrollIF[n] = x_scroll + (col ? (CurXCoordInc[n] >> 1) : 0);
    draw(n, s, w, pix_base_or);
-   ApplyWin(n, s);
+   ApplyLayerWin(n, s);
   }
 
   if(up_h)
@@ -5160,6 +5182,22 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
    DrawSpriteData[(HRes & 0x2) >> 0x1][(SDCTL >> 8) & 0x1][SPCTL_Low](use_vdp1_alt ? LIB[vdp2_line].vdp1_line_alt : LIB[vdp2_line].vdp1_line, use_vdp1_alt ? LIB[vdp2_line].vdp1_alt_hires8 : LIB[vdp2_line].vdp1_hires8, w);
   }
 
+  /* If the line has VDP1's 2x rows, the sprite layer is drawn again from them,
+   * after the other layers. On a 640 or 704 wide line, an 8 bpp framebuffer is
+   * doubled only in height, and a 16 bpp one fills the line only at 2x. */
+  const bool spr_hires8 = LIB[vdp2_line].vdp1_hires8;
+  const bool spr_up = Upscale && LIB[vdp2_line].vdp1_up_valid && (up_h ? !spr_hires8 : (!spr_hires8 || up_v));
+  /* The layers that are drawn on the line, as WinUp_Apply takes them. */
+  unsigned layers = ((BGON & 0x10) ? (1U << WINLAYER_RBG0) : 0) | ((BGON & 0x20) ? (1U << WINLAYER_NBG0) : 0);
+
+  WinUp = false;
+  if(spr_up && (SPCTL_Low & 0x10))
+  {
+   WinUp = (WinControl[WINLAYER_CC] & 0x20);
+   for(unsigned n = 0; n <= WINLAYER_RBG0; n++)
+    WinUp |= (bool)(WinControl[n] & 0x20);
+  }
+
   if(BGON & 0x30)
   {
    // LB.lc handling: pre-fill the line-colour-index buffer at
@@ -5359,6 +5397,7 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
      ccmode = (SFCCMD >> (n << 1)) & 0x3;
      if(!((CCCTL >> n) & 1))
       ccmode = 0;
+     layers |= 1U << n;
      //
      //
      const uint32_t prio = NBGPrioNum[n];
@@ -5398,7 +5437,7 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
       DrawNBG23[colornum][igntp][priomode % 3][ccmode](n, LB.nbg[n] + 8, w, pix_base_or);
 
      ApplyHMosaic(n, LB.nbg[n] + 8, w);
-     ApplyWin(n, LB.nbg[n] + 8);
+     ApplyLayerWin(n, LB.nbg[n] + 8);
      if(up_h)
       DOUBLEIZE_U64(LB.nbg[n] + 8, w);
      LB_clean_nbg[n] = false;
@@ -5417,12 +5456,6 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
   //
   //
   // Apply window to sprite linebuffer after BG layers have windows applied.
-  /* If the line has VDP1's 2x rows, the sprite layer is drawn again from them.
-   * The other layers have already used the native sprite window bits. On a 640
-   * or 704 wide line, an 8 bpp framebuffer is doubled only in height. A 16 bpp
-   * framebuffer has 320 or 352 dots there and fills the line at 2x. */
-  const bool spr_hires8 = LIB[vdp2_line].vdp1_hires8;
-  const bool spr_up = Upscale && LIB[vdp2_line].vdp1_up_valid && (up_h ? !spr_hires8 : (!spr_hires8 || up_v));
   const unsigned spr_table = spr_hires8 ? 1 : 0;
   uint16_t (*const up_line)[704] = LIB[vdp2_line].vdp1_up;
   uint16_t win_x[2][2];
@@ -5455,6 +5488,20 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
     rows = 2;
   }
 
+  /* Layers whose two rows differ only by the window. */
+  const unsigned win_kept = (WinUp && rows == 2) ? (layers & 0xF & ~(((BGON & 0x20) ? 1U : 0) | (nbg_row1[0] ? 1U : 0) | (nbg_row1[1] ? 2U : 0))) : 0;
+
+  if(WinUp)
+  {
+   for(unsigned n = 0; n < 4; n++)
+   {
+    if((win_kept >> n) & 1)
+     memcpy(WinUp_Layer[n], LB.nbg[n] + 8, mix_w * sizeof(uint64_t));
+   }
+
+   WinUp_Apply(layers);
+  }
+
   ApplyWin(WINLAYER_SPRITE, LB.spr);
 
   if(up_h)
@@ -5472,13 +5519,9 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
   {
    if(row)
    {
-    /* Only the sprite layer, the rotation layers, and zoomed NBG0 and NBG1 can
-     * differ from the first row. */
+    /* Without the windows, only these layers can differ from the first row. */
     if(spr_up)
-    {
      DrawSpriteData[spr_table][(SDCTL >> 8) & 0x1][SPCTL_Low](up_line[1], spr_hires8, mix_w);
-     ApplyWin(WINLAYER_SPRITE, LB.spr);
-    }
 
     for(unsigned n = 0; n < 2; n++)
     {
@@ -5491,6 +5534,20 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
 
     if(BGON & 0x20)
      memcpy(LB.nbg[0] + 8, RBGUp_Row1[1], mix_w * sizeof(uint64_t));
+
+    if(WinUp)
+    {
+     for(unsigned n = 0; n < 4; n++)
+     {
+      if((win_kept >> n) & 1)
+       memcpy(LB.nbg[n] + 8, WinUp_Layer[n], mix_w * sizeof(uint64_t));
+     }
+
+     WinUp_Apply(layers);
+    }
+
+    if(spr_up)
+     ApplyWin(WINLAYER_SPRITE, LB.spr);
 
     target = MDFN_Surface_Line(espec->surface, out_line + 1, SpillRow) + tadj;
    }
