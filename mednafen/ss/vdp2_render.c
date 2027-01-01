@@ -2899,8 +2899,11 @@ static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w
 
  if(EffRPMD < 2)
  {
+  /* RBG1 requires mode 0, so modes 2 and 3 are treated as 0. */
+  const uint8_t ab = (RPMD < 2) ? RPMD : EffRPMD;
+
   for(unsigned x = 0; MDFN_LIKELY(x < rbg_w); x++)
-   LB.rotabsel[x] = RPMD;
+   LB.rotabsel[x] = ab;
  }
  else if(EffRPMD == 3)
   GetWinRotAB();
@@ -3008,8 +3011,7 @@ static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w
   // back to the original variable-i loop covers EffRPMD == 2 (runtime
   // per-coefficient switching), EffRPMD == 3 (window-decided), and the
   // pathological BGON & 0x20 with RPMD >= 2 hardware-invalid case
-  // (which would land an out-of-bounds rs[2] / rs[3] on either path --
-  // existing behavior preserved).
+  // (which is drawn as mode 0).
   if(RPMD < 2)
   {
    const unsigned ci    = RPMD;
@@ -3586,8 +3588,7 @@ static void DrawRBGLayers(const unsigned rbg_w, const bool phased)
    // (RBG1 forces this too) or 1. The variable-ab fallback handles
    // RPMD == 2 (per-coefficient runtime switching) and RPMD == 3
    // (window-decided), plus the pathological RPMD >= 2 with BGON&0x20
-   // case which was already producing rotabsel >= 2 in the existing
-   // path and tripping the same out-of-bounds on LB.rotv[2].
+   // case, for which SetupRotVars fills LB.rotabsel with 0.
    if(RPMD < 2)
     DrawRBG_ConstAB[bmen][colornum][igntp][priomode % 3][ccmode](0, RPMD, LB.rbg0, rbg_w, pix_base_or);
    else

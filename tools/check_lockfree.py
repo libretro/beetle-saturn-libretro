@@ -103,6 +103,9 @@ with tempfile.TemporaryDirectory(prefix='saturn-tests-') as directory:
     vdp2_up = compile_test('vdp2_up_test',
                            [p for p in objects if Path(p).name != 'vdp2_render.o'])
     run([str(vdp2_up)], timeout=60)
+    rbg1 = compile_test('vdp2_rbg1_test',
+                        [p for p in objects if Path(p).name != 'vdp2_render.o'])
+    run([str(rbg1)], timeout=60)
     stv_load = compile_test('stv_rom_load_test', objects)
     stv_roms = scratch / 'stv_roms'
     stv_roms.mkdir()
