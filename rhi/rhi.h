@@ -149,6 +149,9 @@ extern const rhi_backend_t rhi_backend_gl;
 #ifdef RHI_VULKAN
 extern const rhi_backend_t rhi_backend_vulkan;
 #endif
+#ifdef RHI_METAL
+extern const rhi_backend_t rhi_backend_metal;
+#endif
 #ifdef RHI_D3D9
 extern const rhi_backend_t rhi_backend_d3d9;
 #endif

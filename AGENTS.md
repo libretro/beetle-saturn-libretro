@@ -79,6 +79,13 @@ ever edited in this core.
   its textures (a dynamic texture cannot be an array). Direct3D 12 needs
   version 2 of the interface and lends a mapped upload buffer, as Vulkan
   does. `sh tools/rhi/test_d3d.sh` runs all three under wine.
+- **Metal is Apple builds' own** (`rhi_metal.c`: macOS, iOS and tvOS on
+  arm64). It is C over the Objective-C runtime, with rslc's Metal libraries
+  (AIR) of the same GLSL: no Objective-C, no Metal source. It mixes, from a
+  buffer of shared memory it lends, and waits for the command buffer that
+  read it before it is written again. Nothing of it has run on a Mac:
+  `sh tools/rhi/test_metal.sh` runs it on a stand-in (`tools/rhi/host_metal.c`)
+  that executes the shipped AIR and holds the renderer to Metal's rules.
 - **What the mix has no form of is mixed in software**, a frame at a time
   (`VDP2REND_StartFrame`), and shown through the backend. Nothing is
   approximated.
@@ -132,6 +139,10 @@ ever edited in this core.
   the frontend's interface; `RHI_TEST_VALIDATION=1` adds the Vulkan
   validation layer under Direct3D 12. Any change to `rhi_d3d9.c`,
   `rhi_d3d11.c`, `rhi_d3d12.c` or the shaders runs it.
+- `sh tools/rhi/test_metal.sh` - the same two tests of the Metal renderer on
+  the stand-in (its header says what it needs: clang and llvm-dis).
+  `RHI_TEST_SANITIZE=1` adds ASan and UBSan. Any change to `rhi_metal.c` or
+  the shaders runs it.
 - `sh tools/vdp2_slot_test.sh` - NBG0's bitmap reads by VRAM cycle
   pattern slot, needing no BIOS or content: tools/vdp2_slot_bios.s shows
   a bitmap across VRAM-A and VRAM-B with each bank's reads in different

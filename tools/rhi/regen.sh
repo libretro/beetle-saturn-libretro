@@ -1,7 +1,8 @@
 #!/bin/sh
 # Writes the shader headers of rhi/shaders from the GLSL there: SPIR-V for
 # Vulkan, GLSL 3.30 and GLSL ES 3.00 text for OpenGL, shader model 4.0
-# bytecode for Direct3D 11 and DXIL for Direct3D 12; and the shader model 3
+# bytecode for Direct3D 11, DXIL for Direct3D 12 and Metal libraries (AIR)
+# for macOS and for iOS and tvOS; and the shader model 3
 # bytecode of Direct3D 9 from the assembly there. rslc of RetroArch's
 # libretro-common makes all of them, so the core has no shader compiler in it
 # and none is needed to build it.
@@ -16,10 +17,11 @@ cd "$(dirname "$0")/../.."
 OUT=rhi/shaders
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-${CC:-cc} -O1 -w -DRSLC_EXTENDED -ffunction-sections -Wl,--gc-sections \
+${CC:-cc} -O1 -w -DRSLC_EXTENDED -DRSLC_AIR -ffunction-sections -Wl,--gc-sections \
    -I"$RSLC_DIR/include" -I"$RSLC_DIR/gfx/shaders" -o "$TMP/rslc_gen" \
    tools/rhi/rslc_gen.c "$RSLC_DIR"/gfx/shaders/rslc_front.c "$RSLC_DIR"/gfx/shaders/rslc_ir.c \
-   "$RSLC_DIR"/gfx/shaders/rslc_emit.c "$RSLC_DIR"/gfx/shaders/rslc_dxbc.c "$RSLC_DIR"/gfx/shaders/rslc_dxil.c -lm
+   "$RSLC_DIR"/gfx/shaders/rslc_emit.c "$RSLC_DIR"/gfx/shaders/rslc_dxbc.c "$RSLC_DIR"/gfx/shaders/rslc_dxil.c \
+   "$RSLC_DIR"/gfx/shaders/rslc_air.c "$RSLC_DIR"/hash/lrc_hash.c "$RSLC_DIR"/features/features_cpu.c -lm
 
 SOURCES="$OUT/quad.vert $OUT/mix.frag $OUT/blit.frag"
 "$TMP/rslc_gen" spirv "$TMP/spirv.h" $SOURCES
@@ -32,12 +34,18 @@ SOURCES="$OUT/quad.vert $OUT/mix.frag $OUT/blit.frag"
 
 "$TMP/rslc_gen" dxbc "$TMP/dxbc.h" $SOURCES
 "$TMP/rslc_gen" dxil "$TMP/dxil.h" $SOURCES
+{
+   "$TMP/rslc_gen" air_macos "$TMP/air_macos.h" $SOURCES
+   "$TMP/rslc_gen" air_ios "$TMP/air_ios.h" $SOURCES
+   cat "$TMP/air_macos.h"
+   tail -n +2 "$TMP/air_ios.h"
+} > "$TMP/air.h"
 
 # Direct3D 9 has its own assembly, and an assembler here
 ${CC:-cc} -std=c89 -pedantic -O1 -o "$TMP/d3d9_asm" tools/rhi/d3d9_asm.c
 "$TMP/d3d9_asm" "$TMP/d3d9.h" blit="$OUT/blit.ps.asm"
 
-for header in spirv glsl dxbc dxil d3d9; do
+for header in spirv glsl dxbc dxil air d3d9; do
    if [ "${1:-}" = check ]; then
       cmp "$TMP/$header.h" "$OUT/$header.h"
    else

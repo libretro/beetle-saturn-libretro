@@ -83,6 +83,12 @@ int main(int argc, char **argv)
       opts.dst = RSLC_DST_DXIL;
       opts.dx_link_by_location = true;
    }
+   else if (!strcmp(format, "air_macos") || !strcmp(format, "air_ios"))
+   {
+      /* A Metal library a stage, for macOS 10.13 or iOS and tvOS 11 */
+      opts.dst     = RSLC_DST_AIR;
+      opts.version = !strcmp(format, "air_ios") ? RSLC_AIR_IOS : RSLC_AIR_MACOS;
+   }
    else
    {
       fprintf(stderr, "rslc_gen: no format %s\n", format);

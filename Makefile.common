@@ -22,6 +22,10 @@ ifeq ($(RHI_VULKAN), 1)
    INCFLAGS += -I$(CORE_DIR)/rhi/include
    SOURCES_C += $(CORE_DIR)/rhi/rhi_vulkan.c
 endif
+ifeq ($(RHI_METAL), 1)
+   FLAGS += -DRHI_METAL
+   SOURCES_C += $(CORE_DIR)/rhi/rhi_metal.c
+endif
 ifeq ($(RHI_D3D9), 1)
    FLAGS += -DRHI_D3D9
    SOURCES_C += $(CORE_DIR)/rhi/rhi_d3d9.c

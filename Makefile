@@ -67,6 +67,23 @@ ifneq (,$(filter unix win,$(platform)))
    RHI_OPENGL ?= 1
    RHI_VULKAN ?= 1
 endif
+# Metal is reached through the Objective-C runtime: libobjc is all that is
+# linked. METAL_HEADERS=<dir> builds it against other runtime headers and
+# METAL_LIBS is then linked in libobjc's place, which is how
+# tools/rhi/test_metal.sh builds it on Linux.
+ifneq (,$(filter $(platform),osx ios-arm64 tvos-arm64))
+   ifneq ($(arch),ppc)
+      RHI_METAL ?= 1
+   endif
+endif
+ifeq ($(RHI_METAL), 1)
+   ifeq ($(METAL_HEADERS),)
+      LIBS += -lobjc
+   else
+      FLAGS += -I$(METAL_HEADERS)
+      LIBS += $(METAL_LIBS)
+   endif
+endif
 # (Direct3D's interface identifiers are dxguid's; nothing of d3d11.dll or
 # d3d12.dll is linked, nor of d3d9.dll)
 ifeq ($(platform), win)

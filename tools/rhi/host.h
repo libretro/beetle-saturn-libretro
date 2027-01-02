@@ -9,7 +9,9 @@
  * Mesa's software rasterizers, so a test needs no GPU. On Windows
  * (host_d3d.c, which tools/rhi/test_d3d.sh runs under wine): "d3d9",
  * "d3d9ff" (a device without shader model 3), "d3d11", "d3d11v1" (a
- * frontend with version 1 of the Direct3D 11 interface) and "d3d12".
+ * frontend with version 1 of the Direct3D 11 interface) and "d3d12". And
+ * "metal" (host_metal.c, which tools/rhi/test_metal.sh builds): a stand-in
+ * for Metal that runs the renderer's shaders in software.
  */
 #ifndef RHI_TEST_HOST_H
 #define RHI_TEST_HOST_H
@@ -32,6 +34,6 @@ const uint32_t *host_read(unsigned width, unsigned height);
 void host_log(enum retro_log_level level, const char *fmt, ...);
 
 /* The "Renderer" option's value for an api */
-#define host_renderer(api) (!strcmp(api, "vulkan") ? "vulkan" : !strncmp(api, "d3d9", 4) ? "d3d9" : !strncmp(api, "d3d11", 5) ? "d3d11" : !strcmp(api, "d3d12") ? "d3d12" : "opengl")
+#define host_renderer(api) (!strcmp(api, "vulkan") ? "vulkan" : !strcmp(api, "metal") ? "metal" : !strncmp(api, "d3d9", 4) ? "d3d9" : !strncmp(api, "d3d11", 5) ? "d3d11" : !strcmp(api, "d3d12") ? "d3d12" : "opengl")
 
 #endif
