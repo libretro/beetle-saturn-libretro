@@ -1,11 +1,14 @@
-/* host.h for Direct3D, on Windows: "d3d11" (version 2 of the frontend's
- * render interface), "d3d11v1" (version 1 of it) and "d3d12" (version 2,
- * the only one the renderer takes). tools/rhi/test_d3d.sh runs it under
+/* host.h for Direct3D, on Windows: "d3d9", "d3d9ff" (the same on a device
+ * that is told to have no shader model 3: DXVK's d3d9.shaderModel, which
+ * test_d3d.sh sets), "d3d11" (version 2 of the frontend's render
+ * interface), "d3d11v1" (version 1 of it) and "d3d12" (version 2, the only
+ * one the renderer takes). tools/rhi/test_d3d.sh runs it under
  * wine, on DXVK and vkd3d-proton over a Vulkan driver, so a test needs
  * neither Windows nor a GPU.
  *
  * It is a frontend that uses the context as one would: after each picture
- * it has read, the Direct3D 11 context's state is cleared and the next
+ * it has read, the Direct3D 11 context's state is cleared (a Direct3D 9
+ * device's is set to what a renderer must not rely on) and the next
  * lock_context says so, and the sync index is the other one. What a
  * frontend relies on and a renderer can get wrong is counted, and fails the
  * test when the host closes: a picture without a texture, a texture handed
@@ -21,12 +24,13 @@
 
 #include <boolean.h>
 #include <libretro.h>
+#include <libretro_d3d9.h>
 #include <libretro_d3d11.h>
 #include <libretro_d3d12.h>
 
 #include "host.h"
 
-static int api;   /* 11 or 12 */
+static int api;   /* 9, 11 or 12 */
 static unsigned offered = 2, negotiated = 1;
 static struct retro_hw_render_callback hw;
 static unsigned sync_index;
@@ -35,6 +39,11 @@ static int lock_depth;
 static bool context_used;
 static unsigned breaches;
 static uint32_t *picture;
+
+static IDirect3D9 *direct9;
+static IDirect3DDevice9 *device9;
+static struct retro_hw_render_interface_d3d9 interface9;
+static IDirect3DTexture9 *texture9;
 
 static ID3D11Device *device11;
 static ID3D11DeviceContext *context11;
@@ -190,6 +199,117 @@ static const uint32_t *read11(unsigned width, unsigned height)
    return picture;
 }
 
+/* ---- Direct3D 9 ---- */
+
+static void set_texture9(void *handle, IDirect3DTexture9 *texture)
+{
+   (void)handle;
+   if (!lock_depth)
+      breach("set_texture without the lock");
+   if (texture && !waited)
+      breach("set_texture without wait_sync_index before it");
+   if (texture)
+      IDirect3DTexture9_AddRef(texture);
+   if (texture9)
+      IDirect3DTexture9_Release(texture9);
+   texture9 = texture;
+}
+
+static bool open9(void)
+{
+   D3DPRESENT_PARAMETERS present;
+   WNDCLASSA window_class;
+   HWND window;
+
+   memset(&window_class, 0, sizeof(window_class));
+   window_class.lpfnWndProc   = DefWindowProcA;
+   window_class.hInstance     = GetModuleHandleA(NULL);
+   window_class.lpszClassName = "rhi_host";
+   RegisterClassA(&window_class);
+   window  = CreateWindowA("rhi_host", "rhi_host", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480, NULL, NULL, window_class.hInstance, NULL);
+   direct9 = Direct3DCreate9(D3D_SDK_VERSION);
+   if (!window || !direct9)
+      return false;
+   memset(&present, 0, sizeof(present));
+   present.Windowed         = TRUE;
+   present.SwapEffect       = D3DSWAPEFFECT_DISCARD;
+   present.BackBufferFormat = D3DFMT_X8R8G8B8;
+   present.BackBufferWidth  = 640;
+   present.BackBufferHeight = 480;
+   present.hDeviceWindow    = window;
+   return SUCCEEDED(IDirect3D9_CreateDevice(direct9, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window,
+            D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE, &present, &device9));
+}
+
+static const uint32_t *read9(unsigned width, unsigned height)
+{
+   static const RECT corner = { 0, 0, 1, 1 };
+   IDirect3DSurface9 *level = NULL, *copy = NULL;
+   D3DSURFACE_DESC desc;
+   D3DLOCKED_RECT locked;
+   const uint32_t *result = NULL;
+   unsigned y;
+
+   if (!texture9)
+   {
+      breach("a picture without a texture");
+      return NULL;
+   }
+   if (     FAILED(IDirect3DTexture9_GetLevelDesc(texture9, 0, &desc))
+         || desc.Format != D3DFMT_X8R8G8B8
+         || !(desc.Usage & D3DUSAGE_RENDERTARGET)
+         || desc.Width < width
+         || desc.Height < height)
+   {
+      breach("a picture that is no render target, or of another format or size than was said");
+      return NULL;
+   }
+   if (     SUCCEEDED(IDirect3DTexture9_GetSurfaceLevel(texture9, 0, &level))
+         && SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(device9, desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &copy, NULL))
+         && SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(device9, level, copy))
+         && SUCCEEDED(IDirect3DSurface9_LockRect(copy, &locked, NULL, D3DLOCK_READONLY)))
+   {
+      for (y = 0; y < height; y++)
+      {
+         const uint32_t *row = (const uint32_t*)((const uint8_t*)locked.pBits + (size_t)y * locked.Pitch);
+         unsigned x;
+
+         for (x = 0; x < width; x++)
+            picture[y * width + x] = row[x] & 0xFFFFFFu;
+      }
+      IDirect3DSurface9_UnlockRect(copy);
+      result = picture;
+   }
+   if (copy)
+      IDirect3DSurface9_Release(copy);
+   if (level)
+      IDirect3DSurface9_Release(level);
+
+   /* The frontend draws its own frame with the device, and leaves it as
+    * that needed it */
+   IDirect3DDevice9_SetRenderState(device9, D3DRS_ZENABLE, D3DZB_TRUE);
+   IDirect3DDevice9_SetRenderState(device9, D3DRS_ZFUNC, D3DCMP_NEVER);
+   IDirect3DDevice9_SetRenderState(device9, D3DRS_ALPHABLENDENABLE, TRUE);
+   IDirect3DDevice9_SetRenderState(device9, D3DRS_SRCBLEND, D3DBLEND_ZERO);
+   IDirect3DDevice9_SetRenderState(device9, D3DRS_DESTBLEND, D3DBLEND_ONE);
+   IDirect3DDevice9_SetRenderState(device9, D3DRS_ALPHATESTENABLE, TRUE);
+   IDirect3DDevice9_SetRenderState(device9, D3DRS_ALPHAFUNC, D3DCMP_NEVER);
+   IDirect3DDevice9_SetRenderState(device9, D3DRS_CULLMODE, D3DCULL_CW);
+   IDirect3DDevice9_SetRenderState(device9, D3DRS_SCISSORTESTENABLE, TRUE);
+   IDirect3DDevice9_SetScissorRect(device9, &corner);
+   IDirect3DDevice9_SetRenderState(device9, D3DRS_COLORWRITEENABLE, 0);
+   IDirect3DDevice9_SetRenderState(device9, D3DRS_SRGBWRITEENABLE, TRUE);
+   IDirect3DDevice9_SetSamplerState(device9, 0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+   IDirect3DDevice9_SetSamplerState(device9, 0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+   IDirect3DDevice9_SetSamplerState(device9, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+   IDirect3DDevice9_SetSamplerState(device9, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+   IDirect3DDevice9_SetSamplerState(device9, 0, D3DSAMP_SRGBTEXTURE, TRUE);
+   IDirect3DDevice9_SetTextureStageState(device9, 0, D3DTSS_COLOROP, D3DTOP_DISABLE);
+   IDirect3DDevice9_SetFVF(device9, D3DFVF_XYZ);
+   context_used = true;
+   return result;
+}
+
 /* ---- Direct3D 12 ---- */
 
 static void wait12(void)
@@ -334,6 +454,11 @@ bool host_open(const char *name)
    if (!picture)
       return false;
 
+   if (!strcmp(name, "d3d9") || !strcmp(name, "d3d9ff"))
+   {
+      api = 9;
+      return open9();
+   }
    if (!strcmp(name, "d3d11") || !strcmp(name, "d3d11v1"))
    {
       static const D3D_FEATURE_LEVEL want = D3D_FEATURE_LEVEL_11_0;
@@ -385,16 +510,16 @@ bool host_environment(unsigned cmd, void *data)
    switch (cmd)
    {
       case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
-         *(unsigned*)data = (api == 12) ? RETRO_HW_CONTEXT_D3D12 : RETRO_HW_CONTEXT_D3D11;
+         *(unsigned*)data = (api == 12) ? RETRO_HW_CONTEXT_D3D12 : (api == 9) ? RETRO_HW_CONTEXT_D3D9 : RETRO_HW_CONTEXT_D3D11;
          return true;
       case RETRO_ENVIRONMENT_SET_HW_RENDER:
          hw = *(struct retro_hw_render_callback*)data;
-         return hw.context_type == ((api == 12) ? RETRO_HW_CONTEXT_D3D12 : RETRO_HW_CONTEXT_D3D11);
+         return hw.context_type == ((api == 12) ? RETRO_HW_CONTEXT_D3D12 : (api == 9) ? RETRO_HW_CONTEXT_D3D9 : RETRO_HW_CONTEXT_D3D11);
       case RETRO_ENVIRONMENT_GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT:
       {
          struct retro_hw_render_context_negotiation_interface *iface = (struct retro_hw_render_context_negotiation_interface*)data;
 
-         if (offered < 2)
+         if (offered < 2 || api == 9)
             return false;
          if (api == 12 && iface->interface_type == RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_D3D12)
             iface->interface_version = RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_D3D12_VERSION;
@@ -419,7 +544,22 @@ bool host_environment(unsigned cmd, void *data)
          return true;
       }
       case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE:
-         if (api == 12)
+         if (api == 9)
+         {
+            memset(&interface9, 0, sizeof(interface9));
+            interface9.interface_type      = RETRO_HW_RENDER_INTERFACE_D3D9;
+            interface9.interface_version   = RETRO_HW_RENDER_INTERFACE_D3D9_VERSION;
+            interface9.handle              = &interface9;
+            interface9.device              = device9;
+            interface9.lock_context        = lock11;
+            interface9.unlock_context      = unlock11;
+            interface9.set_texture         = set_texture9;
+            interface9.get_sync_index      = get_sync_index;
+            interface9.get_sync_index_mask = get_sync_index_mask;
+            interface9.wait_sync_index     = wait_sync_index;
+            *(const void**)data = &interface9;
+         }
+         else if (api == 12)
          {
             memset(&interface12, 0, sizeof(interface12));
             interface12.interface_type    = RETRO_HW_RENDER_INTERFACE_D3D12;
@@ -473,7 +613,7 @@ const uint32_t *host_read(unsigned width, unsigned height)
 
    if (lock_depth)
       breach("the lock is held while the picture is shown");
-   pixels     = (api == 12) ? read12(width, height) : read11(width, height);
+   pixels     = (api == 12) ? read12(width, height) : (api == 9) ? read9(width, height) : read11(width, height);
    sync_index ^= 1;
    waited     = false;
    return pixels;

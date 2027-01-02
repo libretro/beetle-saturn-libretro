@@ -37,6 +37,9 @@ static const rhi_backend_t *const rhi_backends[] =
 #ifdef RHI_OPENGL
    &rhi_backend_gl,
 #endif
+#ifdef RHI_D3D9
+   &rhi_backend_d3d9,
+#endif
    NULL
 };
 
@@ -69,6 +72,11 @@ const rhi_backend_t *rhi_select(const char *option, retro_environment_t env, ret
          || preferred == RETRO_HW_CONTEXT_OPENGLES3
          || preferred == RETRO_HW_CONTEXT_OPENGLES_VERSION)
       preferred = RETRO_HW_CONTEXT_OPENGL;
+
+   /* Direct3D 9 only ever shows the software renderer's frames, which the
+    * software renderer does with a copy less: it is for who asks for it */
+   if (preferred == RETRO_HW_CONTEXT_D3D9)
+      return NULL;
 
    for (i = 0; rhi_backends[i]; i++)
    {

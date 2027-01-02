@@ -542,7 +542,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "beetle_saturn_renderer",
       "Renderer (Restart Required)",
       NULL,
-      "The renderer that mixes VDP2's layers into the picture. 'Software' does it on the CPU. 'Vulkan', 'Direct3D 11', 'Direct3D 12' and 'OpenGL' do it in a shader, with the same result in every pixel. OpenGL needs OpenGL 3.3 or OpenGL ES 3.0 for that, and shows the software renderer's picture on an older one. Interlaced frames and frames with the horizontal blend, the improved mesh or a light gun are always mixed on the CPU. 'Auto' is the renderer of the frontend's video driver, or 'Software' where there is none for it.",
+      "The renderer that mixes VDP2's layers into the picture. 'Software' does it on the CPU. 'Vulkan', 'Direct3D 11', 'Direct3D 12' and 'OpenGL' do it in a shader, with the same result in every pixel. OpenGL needs OpenGL 3.3 or OpenGL ES 3.0 for that, and shows the software renderer's picture on an older one, as 'Direct3D 9' always does. Interlaced frames and frames with the horizontal blend, the improved mesh or a light gun are always mixed on the CPU. 'Auto' is the renderer of the frontend's video driver, or 'Software' where there is none for it.",
       NULL,
       "video",
       {
@@ -553,6 +553,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
 #endif
 #ifdef RHI_VULKAN
          { "vulkan",   "Vulkan" },
+#endif
+#ifdef RHI_D3D9
+         { "d3d9",     "Direct3D 9" },
 #endif
 #ifdef RHI_D3D11
          { "d3d11",    "Direct3D 11" },

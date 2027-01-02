@@ -68,8 +68,9 @@ ifneq (,$(filter unix win,$(platform)))
    RHI_VULKAN ?= 1
 endif
 # (Direct3D's interface identifiers are dxguid's; nothing of d3d11.dll or
-# d3d12.dll is linked)
+# d3d12.dll is linked, nor of d3d9.dll)
 ifeq ($(platform), win)
+   RHI_D3D9 ?= 1
    RHI_D3D11 ?= 1
    RHI_D3D12 ?= 1
    ifeq ($(RHI_D3D12), 1)
