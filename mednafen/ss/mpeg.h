@@ -292,7 +292,8 @@ enum
 {
  MPEG_MUT_R   = 0x01, /* mute the right channel    */
  MPEG_MUT_L   = 0x02, /* mute the left channel     */
- MPEG_MUT_DFL = 0x04  /* always set, mutes nothing */
+ MPEG_MUT_DFL = 0x04, /* always set, mutes nothing */
+ MPEG_MUT_KEEP = 0x80 /* leave the mute alone      */
 };
 
 /*

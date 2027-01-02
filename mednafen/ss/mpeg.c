@@ -1136,7 +1136,7 @@ bool MPEG_Command(uint8_t cmd, const uint16_t cd[4],
          const uint16_t pau  = cd[1];
          const uint16_t frz  = cd[3];
 
-         if(mute != MPEG_NOCHG8)
+         if(!(mute & MPEG_MUT_KEEP))
             AudioMute = mute;
 
          if(pau != MPEG_NOCHG16)

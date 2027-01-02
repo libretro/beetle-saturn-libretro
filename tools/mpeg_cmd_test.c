@@ -1373,6 +1373,20 @@ int main(void)
             expect_true("left muted with the fixed bit",  !nonzero_l);
             expect_true("right muted with the fixed bit", !nonzero_r);
 
+            /* Bit 7 leaves the mute alone, whatever the other bits say. */
+            Cmd(MPEG_CMD_SET_DECMETHOD, MPEG_MUT_KEEP | MPEG_MUT_DFL,
+                MPEG_NOCHG16, 0, MPEG_NOCHG16);
+            n = MPEG_ReadAudio(pcm, 64);
+            nonzero_l = nonzero_r = 0;
+            for(i = 0; i < n; i++)
+            {
+               if(pcm[i * 2 + 0]) nonzero_l = 1;
+               if(pcm[i * 2 + 1]) nonzero_r = 1;
+            }
+            expect_true("audio left to keep muted",   n > 0);
+            expect_true("left mute kept by bit 7",    !nonzero_l);
+            expect_true("right mute kept by bit 7",   !nonzero_r);
+
             Cmd(MPEG_CMD_SET_DECMETHOD, MPEG_MUT_DFL, MPEG_NOCHG16, 0, MPEG_NOCHG16);
             n = MPEG_ReadAudio(pcm, 64);
             nonzero_l = nonzero_r = 0;
