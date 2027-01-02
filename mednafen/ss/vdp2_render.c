@@ -1791,8 +1791,13 @@ static NO_INLINE void ApplyHMosaic(const unsigned layer, uint64_t* buf, const un
  }
  assert(x <= w);
 
- for(uint64_t b = buf[x]; x < w; x++)
-  buf[x] = b;
+ /* (with nothing left, buf[x] is one past the line: a 2x phase of RBG1 ends
+  * where its array does) */
+ if(x < w)
+ {
+  for(uint64_t b = buf[x]; x < w; x++)
+   buf[x] = b;
+ }
 }
 #if defined(__GNUC__) && !defined(__clang__)
  #pragma GCC pop_options
