@@ -886,7 +886,14 @@ void SMPC_EndFrame(EmulateSpecStruct* espec, const sscpu_timestamp_t timestamp)
 
   for(unsigned i = 0; i < 2; i++)
   {
-   IOPorts[i]->vt->Draw(IOPorts[i], espec->surface, &espec->DisplayRect, espec->LineWidths, espec->InterlaceOn ? espec->InterlaceField : -1, gun_x_sn, gun_x_on, gun_x_d);
+   if(espec->LineDouble)
+   {
+    /* A scanline's two rows are where an interlaced picture has its two fields. */
+    IOPorts[i]->vt->Draw(IOPorts[i], espec->surface, &espec->DisplayRect, espec->LineWidths, 0, gun_x_sn, gun_x_on, gun_x_d);
+    IOPorts[i]->vt->Draw(IOPorts[i], espec->surface, &espec->DisplayRect, espec->LineWidths, 1, gun_x_sn, gun_x_on, gun_x_d);
+   }
+   else
+    IOPorts[i]->vt->Draw(IOPorts[i], espec->surface, &espec->DisplayRect, espec->LineWidths, espec->InterlaceOn ? espec->InterlaceField : -1, gun_x_sn, gun_x_on, gun_x_d);
   }
  }
 }

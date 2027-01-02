@@ -154,6 +154,12 @@ extern MDFNGI EmulatedSS;
  * reaches into.  See the include block above for why vdp2.h isn't
  * pulled in directly. */
 extern void VDP2_SetDeinterlaceMode(unsigned mode);
+extern void VDP2_SetUpscale(bool enabled);
+
+/* The 2x internal resolution option. The renderer applies it from the next
+ * frame on. LineDouble in EmulateSpecStruct says whether a finished frame has
+ * two rows for each scanline. */
+static bool upscale_2x = false;
 
 #ifdef NEED_DEINTERLACER
 static bool PrevInterlaced;
@@ -642,6 +648,14 @@ static void check_variables(bool startup)
    {
       bool newval = (!strcmp(var.value, "enabled"));
       DoHBlend = newval;
+   }
+
+   var.key = "beetle_saturn_internal_resolution";
+   var.value = NULL;
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+   {
+      upscale_2x = (strcmp(var.value, "2x") == 0);
+      VDP2_SetUpscale(upscale_2x);
    }
 
    var.key = "beetle_saturn_deinterlacer";
@@ -1357,6 +1371,8 @@ static bool current_frame_is_sim = false;
  * overscan mask, which would start the window inside a row. */
 static MDFN_Surface lent_surf;
 static bool         last_frame_interlaced;
+/* The previous frame had two rows for each scanline (2x). */
+static bool         last_frame_line_double;
 /* The previous frame's interlace state went through the deinterlacer
  * (or was progressive): PrevInterlaced describes its output. */
 static bool         last_frame_settled;
@@ -1405,7 +1421,7 @@ static MDFN_Surface *acquire_lent_surface(unsigned linevisfirst)
    lent_surf.w          = (int32_t)game_width;
    lent_surf.h          = (int32_t)game_height;
    lent_surf.pitchinpix = (int32_t)(fb.pitch / sizeof(uint32_t));
-   lent_surf.y0         = (int32_t)(linevisfirst << PrevInterlaced);
+   lent_surf.y0         = (int32_t)(linevisfirst << (PrevInterlaced || last_frame_line_double));
    /* Bob: one field at half height */
    lent_surf.fold       = (last_frame_interlaced && !PrevInterlaced) ? 1 : 0;
    lent_interlaced      = last_frame_interlaced;
@@ -1486,6 +1502,7 @@ void retro_run(void)
 
    /* Before the deinterlacer clears it: next frame's lend decision. */
    last_frame_interlaced = spec.InterlaceOn;
+   last_frame_line_double = spec.LineDouble;
    /* The loan was made for this interlace state, and for a folded or
     * full-height picture as the deinterlacer now produces it. */
    last_frame_settled    = !lent || lent_interlaced == spec.InterlaceOn;
@@ -1527,10 +1544,10 @@ void retro_run(void)
    const uint32_t *pix = surf->pixels;
    size_t pitch        = FB_WIDTH * sizeof(uint32_t);
 
-   hires_h_mode  = (rects[0] == 704) ? true : false;
+   hires_h_mode  = (rects[0] == 704 || upscale_2x) ? true : false;
    overscan_mask = (h_mask >> 1) << hires_h_mode;
    cur_width     = rects[0] - (h_mask << hires_h_mode);
-   cur_height    = (linevislast + 1 - linevisfirst) << PrevInterlaced;
+   cur_height    = (linevislast + 1 - linevisfirst) << (PrevInterlaced || spec.LineDouble);
 
    if (cur_width != game_width || cur_height != game_height)
    {
@@ -1553,9 +1570,11 @@ void retro_run(void)
 
       game_width  = cur_width;
       game_height = cur_height;
-
-      input_set_geometry(cur_width, cur_height);
    }
+
+   /* Pointer and gun coordinates use the native height. At 2x it can change
+    * while the size of the picture stays the same. */
+   input_set_geometry(cur_width, cur_height >> spec.LineDouble);
 
    if (lent)
    {
@@ -1570,7 +1589,7 @@ void retro_run(void)
    }
    else
    {
-      pix += surf->pitchinpix * (linevisfirst << PrevInterlaced) + overscan_mask;
+      pix += surf->pitchinpix * (linevisfirst << (PrevInterlaced || spec.LineDouble)) + overscan_mask;
       fb   = pix;
       video_cb(fb, game_width, game_height, pitch);
    }

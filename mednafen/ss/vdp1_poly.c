@@ -117,6 +117,9 @@ static int32_t PolygonResumeBase(const uint16_t* cmd_data, const int gourauden)
  PrimData.e[1] = e1;
  PrimData.iter = iter;
 
+ if(VDP1_UpEnabled)
+  VDP1_Up_Advance(iter + 1);
+
  return ret;
 }
 
@@ -161,6 +164,9 @@ static INLINE int32_t CMD_PolygonG_T(const uint16_t* cmd_data, const int gouraud
  EdgeStepper_Setup(&PrimData.e[1], gourauden, &p[1], &p[2], dmax);
  PrimData.iter = dmax;
  PrimData.need_line_resume = false;
+
+ if(VDP1_UpEnabled)
+  VDP1_Up_Quad(cmd_data, p, 0, NULL, 0);
 
  return ret;
 }

@@ -566,10 +566,15 @@ static INLINE int32_t AddHCounter(const sscpu_timestamp_t event_timestamp, int32
 
        r->KAstAccum = rp->KAstAccum;
        r->DKAx = rp->DKAx;
+
+       /* The change to the next line. 2x needs it for the row between them. */
+       r->XspStep = ((int64_t)rp->RotMatrix[0] * rp->DXst + (int64_t)rp->RotMatrix[1] * rp->DYst) >> 10;
+       r->YspStep = ((int64_t)rp->RotMatrix[3] * rp->DXst + (int64_t)rp->RotMatrix[4] * rp->DYst) >> 10;
+       r->KAstStep = rp->DKAst;
       }
      }
     }
-    lib->vdp1_hires8 = VDP1_GetLine(VCounter, lib->vdp1_line, lib->vdp1_mesh_line, lib->vdp1_line_alt, lib->vdp1_mesh_line_alt, &lib->vdp1_alt_valid, (HRes & 1) ? 352 : 320, (int32_t)RotParams[0].XstAccum >> 1, (int32_t)RotParams[0].YstAccum >> 1, (int32_t)RotParams[0].DX >> 1, (int32_t)RotParams[0].DY >> 1); // Always call, has side effects.
+    lib->vdp1_hires8 = VDP1_GetLine(VCounter, lib->vdp1_line, lib->vdp1_mesh_line, lib->vdp1_line_alt, lib->vdp1_mesh_line_alt, &lib->vdp1_alt_valid, lib->vdp1_up[0], &lib->vdp1_up_valid, (HRes & 1) ? 352 : 320, (int32_t)RotParams[0].XstAccum >> 1, (int32_t)RotParams[0].YstAccum >> 1, (int32_t)RotParams[0].DX >> 1, (int32_t)RotParams[0].DY >> 1); // Always call, has side effects.
     lib->vdp1_alt_hires8 = lib->vdp1_hires8;
     VDP2REND_DrawLine(InternalVB ? -1 : VCounter, CRTLineCounter, !Odd);
     CRTLineCounter++;
@@ -1104,6 +1109,12 @@ void VDP2_SetDeinterlaceMode(unsigned mode)
  DeinterlaceMode = mode;
  UpdateVDP1AltFieldCapture();
  VDP2REND_SetDeinterlaceMode(mode);
+}
+
+void VDP2_SetUpscale(bool enabled)
+{
+ VDP1_SetUpscale(enabled);
+ VDP2REND_SetUpscale(enabled);
 }
 
 void VDP2_StateAction(StateMem* sm, const unsigned load, const bool data_only)

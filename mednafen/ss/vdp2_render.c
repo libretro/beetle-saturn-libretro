@@ -142,6 +142,23 @@ typedef struct
 static VDP2LineState ProgressiveLineState[2];
 static bool ProgressiveLineStateValid[2];
 
+/* 2x internal resolution.
+ *
+ * A frame is 640 or 704 dots wide and has two rows for each scanline. The
+ * high-res modes already have the width and the interlaced modes the rows,
+ * so they are not doubled again in that direction. Sprites come from VDP1's
+ * 2x framebuffers. The rotation layers and zoomed NBG0 and NBG1 are also drawn
+ * between their native dots and lines (see RBGUp_Setup and NBGUp_Draw). The
+ * other layers are drawn at native size and doubled before the mix.
+ *
+ * UpscaleNext is the option, set by the emulation thread. Upscale is the
+ * current frame's value, set with espec in VDP2REND_StartFrame. */
+static bool UpscaleNext;
+static bool Upscale;
+
+/* Distance between two native dots in mixed pixels, for the gradation blur. */
+static unsigned BlurStep = 1;
+
 static uint16_t BGON;
 static uint16_t MZCTL;
 static uint8_t MosaicVCount;
@@ -2874,14 +2891,19 @@ static INLINE uint32_t ReadCoeff(const unsigned i, const uint32_t addr)
  * now named in vdp2_render.h (was an anonymous inline `struct {...}
  * rv[2]` previously), so the function signature can reference it
  * directly without __typeof__. */
-static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w)
+/* col: how many dots to the right the per-dot coefficients are read. It is 1 for
+ * the 2x phases that lie between two dots, and 0 otherwise. */
+static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w, const unsigned col)
 {
  const uint8_t EffRPMD = ((BGON & 0x20) ? 0 : RPMD);
 
  if(EffRPMD < 2)
  {
+  /* RBG1 requires mode 0, so modes 2 and 3 are treated as 0. */
+  const uint8_t ab = (RPMD < 2) ? RPMD : EffRPMD;
+
   for(unsigned x = 0; MDFN_LIKELY(x < rbg_w); x++)
-   LB.rotabsel[x] = RPMD;
+   LB.rotabsel[x] = ab;
  }
  else if(EffRPMD == 3)
   GetWinRotAB();
@@ -2989,14 +3011,13 @@ static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w
   // back to the original variable-i loop covers EffRPMD == 2 (runtime
   // per-coefficient switching), EffRPMD == 3 (window-decided), and the
   // pathological BGON & 0x20 with RPMD >= 2 hardware-invalid case
-  // (which would land an out-of-bounds rs[2] / rs[3] on either path --
-  // existing behavior preserved).
+  // (which is drawn as mode 0).
   if(RPMD < 2)
   {
    const unsigned ci    = RPMD;
    const struct VDP2Rend_RotVars* rsi = &rs[ci];
-   const int32_t    rs_KA = rsi->KAstAccum;
    const int32_t    rs_DK = rsi->DKAx;
+   const int32_t    rs_KA = rsi->KAstAccum + (col * rsi->DKAx);
    const bool     wr_lc = (KTCTL[ci] & 0x10);
 
    /* perdot_mask is a loop-invariant 0/~0u toggle.  Per-dot mode
@@ -3046,7 +3067,7 @@ static void SetupRotVars(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w
    for(unsigned x = 0; MDFN_LIKELY(x < rbg_w); x++)
    {
     const unsigned i = ((EffRPMD == 2) ? 0 : LB.rotabsel[x]);
-    const uint32_t addr = GetCoeffAddr(i, rs[i].KAstAccum + (x * rs[i].DKAx));
+    const uint32_t addr = GetCoeffAddr(i, rs[i].KAstAccum + ((x + col) * rs[i].DKAx));
 
     coeff[i] &= perdot_mask;
     if(bank_tab[addr >> 16])
@@ -3479,7 +3500,31 @@ static void (*DrawRBG_ConstAB[2 /*bitmap enable*/][5 /*col mode*/][2 /*igntp*/][
 #define DOUBLEIZE_U64(ptr, orig_len) DOUBLEIZE_BODY(uint64_t, (ptr), (orig_len))
 #define DOUBLEIZE_U8(ptr,  orig_len) DOUBLEIZE_BODY(uint8_t,  (ptr), (orig_len))
 
-static void RBGPP(const unsigned layer, uint64_t* buf, const unsigned rbg_w)
+/* The sprite window has the shape of the sprites. If WinUp is set, the windows are
+ * applied after the 2x sprites are drawn, with their window bits. The native bits
+ * would cut a layer one dot wider than the 2x sprite in front of it covers. */
+static bool WinUp;
+static uint64_t WinUp_Layer[4 /* NBG */][704];
+
+static INLINE void ApplyLayerWin(const unsigned layer, uint64_t* buf)
+{
+ if(!WinUp)
+  ApplyWin(layer, buf);
+}
+
+/* layers: one bit for each WINLAYER_ drawn on the line. RBG1 uses NBG0's bit. */
+static void WinUp_Apply(const unsigned layers)
+{
+ for(unsigned n = 0; n <= WINLAYER_RBG0; n++)
+ {
+  if((layers >> n) & 1)
+   ApplyWin(n, (n == WINLAYER_RBG0) ? LB.rbg0 : (LB.nbg[n] + 8));
+ }
+}
+
+/* phased: buf is one of the 2x phases. On a 640 or 704 wide line, RBGUp_Row
+ * then combines the phases and applies the window. */
+static void RBGPP(const unsigned layer, uint64_t* buf, const unsigned rbg_w, const bool phased)
 {
  ApplyHMosaic(layer, buf, rbg_w);
 
@@ -3494,9 +3539,240 @@ static void RBGPP(const unsigned layer, uint64_t* buf, const unsigned rbg_w)
  }
 
  if(HRes & 0x2)
-  DOUBLEIZE_U64(buf, rbg_w);
+ {
+  if(phased)
+   return;
 
- ApplyWin(layer, buf);
+  DOUBLEIZE_U64(buf, rbg_w);
+ }
+
+ ApplyLayerWin(layer, buf);
+}
+
+/* Draws the line's rotation layers from the values that SetupRotVars set, RBG0
+ * to rbg0 and RBG1 to rbg1. A layer whose buffer is NULL is not drawn. */
+static void DrawRBGLayers(uint64_t* const rbg0, uint64_t* const rbg1, const unsigned rbg_w, const bool phased)
+{
+  // RBG0
+  if(MDFN_LIKELY((BGON & 0x10) && rbg0))
+  {
+   const bool igntp = (BGON >> 12) & 1;
+   const bool bmen = (CHCTLB >> 9) & 1;
+   const unsigned colornum = ((unsigned)(4) < (unsigned)((CHCTLB >> 12) & 0x7) ? (unsigned)(4) : (unsigned)((CHCTLB >> 12) & 0x7));	// TODO: Test 5 ... 7
+   const unsigned priomode = (SFPRMD >> 8) & 0x3;
+   const unsigned ccmode = (CCCTL & 0x10) ? ((SFCCMD >> 8) & 0x3) : 0;
+   const uint32_t prio = RBG0PrioNum;
+   uint32_t pix_base_or;
+
+   pix_base_or = ((colornum >= 3) << PIX_ISRGB_SHIFT);
+   pix_base_or |= ((ColorOffsEn >> 4) & 1) << PIX_COE_SHIFT;
+   pix_base_or |= ((ColorOffsSel >> 4) & 1) << PIX_COSEL_SHIFT;
+   pix_base_or |= ((LineColorEn >> 4) & 1) << PIX_LCE_SHIFT;
+   pix_base_or |= RBG0CCRatio << PIX_CCRATIO_SHIFT;
+   pix_base_or |= (((CCCTL >> 12) & 0x7) == 0x1) << PIX_GRAD_SHIFT;
+   pix_base_or |= ((CCCTL >> 4) & 1) << PIX_LAYER_CCE_SHIFT;
+   pix_base_or |= ((SDCTL >> 4) & 1) << PIX_SHADEN_SHIFT;
+
+   if(ccmode == 0)
+    pix_base_or |= ((CCCTL >> 4) & 1) << PIX_CCE_SHIFT;
+
+   if(priomode >= 1)
+    pix_base_or |= ((prio &~ 1) << PIX_PRIO_SHIFT);
+   else
+    pix_base_or |= (prio << PIX_PRIO_SHIFT);
+
+   // ConstAB dispatch: when RPMD < 2, SetupRotVars filled
+   // LB.rotabsel[] uniformly with RPMD (see line 1899) and that value
+   // is < 2 so LB.rotv[const_ab] is always in-bounds. This covers the
+   // common 3D-game cases -- single rotation parameter, EffRPMD == 0
+   // (RBG1 forces this too) or 1. The variable-ab fallback handles
+   // RPMD == 2 (per-coefficient runtime switching) and RPMD == 3
+   // (window-decided), plus the pathological RPMD >= 2 with BGON&0x20
+   // case, for which SetupRotVars fills LB.rotabsel with 0.
+   if(RPMD < 2)
+    DrawRBG_ConstAB[bmen][colornum][igntp][priomode % 3][ccmode](0, RPMD, rbg0, rbg_w, pix_base_or);
+   else
+    DrawRBG[bmen][colornum][igntp][priomode % 3][ccmode](0, rbg0, rbg_w, pix_base_or);
+   RBGPP(4, rbg0, rbg_w, phased);
+  }
+
+  // RBG1
+  if((BGON & 0x20) && rbg1)
+  {
+   const bool igntp = (BGON >> 8) & 1;
+   const unsigned colornum = ((unsigned)(4) < (unsigned)((CHCTLA >> 4) & 0x7) ? (unsigned)(4) : (unsigned)((CHCTLA >> 4) & 0x7));	// TODO: Test 5 ... 7
+   const unsigned priomode = (SFPRMD >> 0) & 0x3;
+   const unsigned ccmode = (CCCTL & 0x01) ? ((SFCCMD >> 0) & 0x3) : 0;
+   const uint32_t prio = NBGPrioNum[0];
+   uint32_t pix_base_or;
+
+   pix_base_or = (false << PIX_ISRGB_SHIFT);
+   pix_base_or |= ((ColorOffsEn >> 0) & 1) << PIX_COE_SHIFT;
+   pix_base_or |= ((ColorOffsSel >> 0) & 1) << PIX_COSEL_SHIFT;
+   pix_base_or |= ((LineColorEn >> 0) & 1) << PIX_LCE_SHIFT;
+   pix_base_or |= NBGCCRatio[0] << PIX_CCRATIO_SHIFT;
+   pix_base_or |= (((CCCTL >> 12) & 0x7) == 0x2) << PIX_GRAD_SHIFT;
+   pix_base_or |= ((CCCTL >> 0) & 1) << PIX_LAYER_CCE_SHIFT;
+   pix_base_or |= ((SDCTL >> 0) & 1) << PIX_SHADEN_SHIFT;
+
+   if(ccmode == 0)
+    pix_base_or |= ((CCCTL >> 0) & 1) << PIX_CCE_SHIFT;
+
+   if(priomode >= 1)
+    pix_base_or |= ((prio &~ 1) << PIX_PRIO_SHIFT);
+   else
+    pix_base_or |= (prio << PIX_PRIO_SHIFT);
+
+   MDFN_FastArraySet(LB.rotabsel, 1, rbg_w);
+   // RBG1 always uses rotation parameter B (ab == 1) -- the
+   // MDFN_FastArraySet above pins rotabsel uniformly to 1, so this is
+   // an unconditional ConstAB dispatch. Pre-fill kept anyway because
+   // a future change to make RBGPP read rotabsel beyond w would
+   // otherwise see stale content; T_DrawRBG_CAB only writes the [0,w)
+   // range like its variable-ab sibling.
+   DrawRBG_ConstAB[false][colornum][igntp][priomode % 3][ccmode](1, 1, rbg1, rbg_w, pix_base_or);
+   RBGPP(0, rbg1, rbg_w, phased);
+  }
+}
+
+/* The rotation layers at 2x. Each line is drawn once for each phase, by the code
+ * that draws the native line. Phase bit 0 moves the line half a dot to the
+ * right, and bit 1 moves it half a line down. Phase 0 is the native line, so
+ * its dots keep their exact place and value, at the even pixels of the even rows.
+ *
+ * The move down uses this line's own steps, so a table that changes for the next
+ * line has no effect on this one.
+ *
+ * A phase's coefficient is the average of those at the native positions
+ * around it. If they are not near each other (the transparent bit or the
+ * parameter set differs, or the table jumps), the native dot's coefficient is
+ * used, because a value between them belongs to neither side. */
+static uint64_t RBGUp_Phase[2 /* RBG0, RBG1 */][4 /* phase */][352];
+static uint8_t RBGUp_LC[704];
+static struct
+{
+ uint32_t coeff[352];
+ uint8_t absel[352];
+ uint32_t base[2];
+} RBGUp_Coeff[4 /* phase */];
+
+static INLINE bool RBGUp_CoeffNear(const uint32_t a, const uint32_t b, const unsigned ab)
+{
+ const int32_t ca = sign_x_to_s32(24, a);
+ const int32_t cb = sign_x_to_s32(24, b);
+ const int32_t d = abs(ca - cb);
+
+ if((a ^ b) & 0x80000000)
+  return false;
+
+ /* Coefficients that replace Xp are positions. Less than 16 dots apart is near. */
+ if(((KTCTL[ab] >> 2) & 0x3) == 3)
+  return d < (16 << 8);
+
+ /* The others are scales. A perspective table follows 1/n, so a step at most halves it. */
+ return (ca ^ cb) >= 0 && d <= (((abs(ca) > abs(cb)) ? abs(ca) : abs(cb)) >> 1);
+}
+
+static INLINE uint32_t RBGUp_CoeffMid(const unsigned phase, const uint32_t c0, const uint32_t c1, const uint32_t c2, const uint32_t c3, const unsigned ab)
+{
+ int32_t sum;
+
+ if(phase != 3)
+ {
+  const uint32_t c = (phase == 1) ? c1 : c2;
+
+  if(!RBGUp_CoeffNear(c0, c, ab))
+   return c0;
+
+  sum = (sign_x_to_s32(24, c0) + sign_x_to_s32(24, c)) >> 1;
+ }
+ else
+ {
+  if(!RBGUp_CoeffNear(c0, c1, ab) || !RBGUp_CoeffNear(c0, c2, ab) || !RBGUp_CoeffNear(c0, c3, ab))
+   return c0;
+
+  sum = (sign_x_to_s32(24, c0) + sign_x_to_s32(24, c1) + sign_x_to_s32(24, c2) + sign_x_to_s32(24, c3)) >> 2;
+ }
+
+ return (c0 & 0xFF000000) | (sum & 0x00FFFFFF);
+}
+
+/* Calls SetupRotVars for one phase. The phases have to go in order, from 0. */
+static void RBGUp_Setup(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w, const unsigned phase)
+{
+ const unsigned col = phase & 1;
+ const unsigned row = phase >> 1;
+ struct VDP2Rend_RotVars prs[2];
+
+ for(unsigned i = 0; i < 2; i++)
+ {
+  prs[i] = rs[i];
+  prs[i].Xsp += ((col ? (int32_t)rs[i].dX : 0) + (row ? rs[i].XspStep : 0)) >> 1;
+  prs[i].Ysp += ((col ? (int32_t)rs[i].dY : 0) + (row ? rs[i].YspStep : 0)) >> 1;
+  /* This is a whole step, to read the coefficient at the next line's position. */
+  prs[i].KAstAccum += row ? rs[i].KAstStep : 0;
+ }
+
+ SetupRotVars(prs, rbg_w, col);
+
+ memcpy(RBGUp_Coeff[phase].coeff, LB.rotcoeff, rbg_w * sizeof(uint32_t));
+ memcpy(RBGUp_Coeff[phase].absel, LB.rotabsel, rbg_w);
+ for(unsigned i = 0; i < 2; i++)
+  RBGUp_Coeff[phase].base[i] = LB.rotv[i].base_coeff;
+
+ if(!phase)
+  return;
+
+ for(unsigned i = 0; i < 2; i++)
+ {
+  LB.rotv[i].base_coeff = RBGUp_CoeffMid(phase, RBGUp_Coeff[0].base[i], RBGUp_Coeff[1].base[i], RBGUp_Coeff[2].base[i], RBGUp_Coeff[3].base[i], i);
+ }
+
+ for(unsigned x = 0; MDFN_LIKELY(x < rbg_w); x++)
+ {
+  const unsigned ab = RBGUp_Coeff[0].absel[x];
+  bool same_ab = true;
+
+  for(unsigned p = 1; p <= phase; p++)
+   same_ab &= (RBGUp_Coeff[p].absel[x] == ab);
+
+  LB.rotabsel[x] = ab;
+  LB.rotcoeff[x] = same_ab ? RBGUp_CoeffMid(phase, RBGUp_Coeff[0].coeff[x], RBGUp_Coeff[1].coeff[x], RBGUp_Coeff[2].coeff[x], RBGUp_Coeff[3].coeff[x], ab & 1)
+			   : RBGUp_Coeff[0].coeff[x];
+ }
+}
+
+/* Mosaic repeats one dot over a block, so every phase shows phase 0 and only
+ * that one is drawn. */
+static INLINE bool RBGUp_Mosaic(const unsigned n)
+{
+ return (MZCTL & (n ? 0x01 : 0x10)) && ((MZCTL >> 8) & 0xF);
+}
+
+/* Combines two phases, which DrawRBGLayers drew to RBGUp_Phase, into one of the
+ * line's two rows. The row goes to the layers' line buffers. */
+static void RBGUp_Row(const unsigned rbg_w, const unsigned row)
+{
+ for(unsigned n = 0; n < 2; n++)
+ {
+  if(!(BGON & (n ? 0x20 : 0x10)))
+   continue;
+
+  uint64_t* const d = n ? (LB.nbg[0] + 8) : LB.rbg0;
+  const unsigned phase = RBGUp_Mosaic(n) ? 0 : (row << 1);
+  const uint64_t* const s0 = RBGUp_Phase[n][phase];
+  const uint64_t* const s1 = RBGUp_Phase[n][phase + !RBGUp_Mosaic(n)];
+
+  for(unsigned x = 0; MDFN_LIKELY(x < rbg_w); x++)
+  {
+   d[(x << 1) + 0] = s0[x];
+   d[(x << 1) + 1] = s1[x];
+  }
+
+  /* Windows count the dots of the full width, so RBGPP could not apply them. */
+  if(HRes & 0x2)
+   ApplyLayerWin(n ? WINLAYER_NBG0 : WINLAYER_RBG0, d);
+ }
 }
 
 // Call before DrawSpriteData()
@@ -3972,10 +4248,8 @@ static MDFN_FORCE_INLINE uint32_t MixIt_coloroffs_rgb24(uint32_t rgb_tmp,
 #define T_MixIt_BODY(DUALEN, SPECIAL, CCRTMD, CCMD) \
 {                                                                                                                                           \
  const uint32_t* lclut = &ColorCache[CurLCColor &~ 0x7F];                                                                                   \
- uint32_t blurprev[2];                                                                                                                      \
-                                                                                                                                           \
- if((SPECIAL) == MIXIT_SPECIAL_GRAD)                                                                                                        \
-  blurprev[0] = blurprev[1] = *blursrc >> PIX_RGB_SHIFT;                                                                                    \
+ /* A copy that the stores to target cannot change */                                                                                       \
+ const unsigned blurstep = BlurStep;                                                                                                        \
                                                                                                                                            \
  uint32_t line_pix_l;                                                                                                                       \
  {                                                                                                                                          \
@@ -4070,11 +4344,11 @@ static MDFN_FORCE_INLINE uint32_t MixIt_coloroffs_rgb24(uint32_t rgb_tmp,
   if((SPECIAL) == MIXIT_SPECIAL_GRAD)                                                                                                       \
   {                                                                                                                                         \
    const uint32_t blurpie = blursrc[i] >> PIX_RGB_SHIFT;                                                                                    \
+   const uint32_t blurprev1 = blursrc[(i >= blurstep) ? (i - blurstep) : 0] >> PIX_RGB_SHIFT;                                               \
+   const uint32_t blurprev0 = blursrc[(i >= (blurstep << 1)) ? (i - (blurstep << 1)) : 0] >> PIX_RGB_SHIFT;                                 \
                                                                                                                                            \
-   blurcake = ((blurprev[0] + blurprev[1]) - ((blurprev[0] ^ blurprev[1]) & 0x01010101)) >> 1;                                              \
+   blurcake = ((blurprev0 + blurprev1) - ((blurprev0 ^ blurprev1) & 0x01010101)) >> 1;                                                      \
    blurcake = ((blurcake + blurpie) - ((blurcake ^ blurpie) & 0x01010101)) >> 1;                                                            \
-   blurprev[0] = blurprev[1];                                                                                                               \
-   blurprev[1] = blurpie;                                                                                                                   \
   }                                                                                                                                         \
                                                                                                                                            \
 /* */                                                                                                                                       \
@@ -4428,8 +4702,10 @@ static INLINE void ApplyMeshOverlay(uint32_t* target, const uint16_t* mesh_line,
 
 /* Blend a row of w pixels in place; low-res rows come out 2w wide. The
  * row takes at most cw pixels (a lent window's width): stores past it
- * are dropped, the returned width is the full one. */
-static int32_t ApplyHBlend(uint32_t* const target, int32_t w, int32_t cw)
+ * are dropped, the returned width is the full one.
+ * wide: the row already has its full width, from a high-res mode or from 2x. A
+ * row doubled by 2x gives the same pixels as the low-res row. */
+static int32_t ApplyHBlend(uint32_t* const target, int32_t w, int32_t cw, const bool wide)
 {
  #define BHALF(m, n) ((((uint64_t)(m) + (n)) - (((m) ^ (n)) & 0x01010101)) >> 1)
 
@@ -4443,7 +4719,7 @@ static int32_t ApplyHBlend(uint32_t* const target, int32_t w, int32_t cw)
  if(MDFN_UNLIKELY(w < 4))
   return w;
 
- if(!(HRes & 0x2))
+ if(!wide)
  {
   if(MDFN_UNLIKELY(cw < (w << 1)))
   {
@@ -4562,12 +4838,111 @@ static INLINE void LoadLineState(const VDP2LineState* st)
  MosaicVCount = st->MosaicVCount;
 }
 
-static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line, const bool field)
+/* NBG0 and NBG1 at 2x. Like the rotation layers, a zoomed layer is also drawn at
+ * the positions between its native dots and lines. The native dots keep their
+ * exact place and value, at the even pixels of the even rows.
+ *
+ * Vertical cell scroll fetches its positions once for each line. A layer that
+ * uses it is drawn between its dots, but not between its lines. */
+typedef void (*nbg_draw_fn)(const unsigned n, uint64_t* bgbuf, const unsigned w, const uint32_t pix_base_or);
+
+static uint64_t NBGUp_Phase[2 /* phase */][8 + 352 + 8];
+static uint64_t NBGUp_Row1[2 /* NBG */][2 /* phase */][8 + 704 + 8];
+
+static INLINE bool NBGUp_Zoomed(const unsigned n)
 {
- const int32_t tvdw = ((!CorrectAspect || Clock28M) ? 352 : 330) << ((HRes & 0x2) >> 1);
+ /* Mosaic repeats one dot over a block, so there is nothing between two dots. */
+ if((MZCTL & (1U << n)) && (MZCTL & 0xFF00))
+  return false;
+
+ return CurXCoordInc[n] != 0x100 || YCoordInc[n] != 0x100;
+}
+
+/* Draws the layer and applies its window. Row 0 goes to the layer's line buffer,
+ * and the phases of row 1 stay in NBGUp_Row1 until NBGUp_ShowRow1 puts them
+ * there. A line whose width is not doubled has one phase, drawn in place.
+ * Returns true if the rows differ. */
+static bool NBGUp_Draw(const nbg_draw_fn draw, const unsigned n, const unsigned w, const uint32_t pix_base_or, const unsigned up_h, const unsigned up_v)
+{
+ uint64_t* const line = LB.nbg[n] + 8;
+ const uint32_t x_scroll = CurXScrollIF[n];
+ const uint32_t y_accum = MosEff_YCoordAccum[n];
+ const unsigned rows = (up_v && !((SCRCTL >> (n << 3)) & 0x1)) ? 2 : 1;
+ bool differ = false;
+
+ for(unsigned row = 0; row < rows; row++)
+ {
+  MosEff_YCoordAccum[n] = y_accum + (row ? (YCoordInc[n] >> 1) : 0);
+
+  for(unsigned col = 0; col <= up_h; col++)
+  {
+   uint64_t* const s = row ? (NBGUp_Row1[n][col] + 8) : (up_h ? (NBGUp_Phase[col] + 8) : line);
+
+   CurXScrollIF[n] = x_scroll + (col ? (CurXCoordInc[n] >> 1) : 0);
+   draw(n, s, w, pix_base_or);
+   ApplyLayerWin(n, s);
+
+   if(row)
+    differ |= (memcmp(s, up_h ? (NBGUp_Phase[col] + 8) : line, w * sizeof(uint64_t)) != 0);
+  }
+ }
+
+ if(up_h)
+ {
+  const uint64_t* const s0 = NBGUp_Phase[0] + 8;
+  const uint64_t* const s1 = NBGUp_Phase[1] + 8;
+
+  for(unsigned x = 0; MDFN_LIKELY(x < w); x++)
+  {
+   line[(x << 1) + 0] = s0[x];
+   line[(x << 1) + 1] = s1[x];
+  }
+ }
+
+ CurXScrollIF[n] = x_scroll;
+ MosEff_YCoordAccum[n] = y_accum;
+
+ return differ;
+}
+
+/* Puts row 1 in the layer's line buffer. */
+static void NBGUp_ShowRow1(const unsigned n, const unsigned w, const unsigned up_h)
+{
+ uint64_t* const line = LB.nbg[n] + 8;
+ const uint64_t* const s0 = NBGUp_Row1[n][0] + 8;
+
+ if(up_h)
+ {
+  const uint64_t* const s1 = NBGUp_Row1[n][1] + 8;
+
+  for(unsigned x = 0; MDFN_LIKELY(x < w); x++)
+  {
+   line[(x << 1) + 0] = s0[x];
+   line[(x << 1) + 1] = s1[x];
+  }
+ }
+ else
+  memcpy(line, s0, w * sizeof(uint64_t));
+}
+
+/* line: the scanline, or the scanline's row in an interlaced picture. */
+static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, const bool field)
+{
+ /* At 2x, up_h is 1 if the line's width is doubled (320 or 352 dots), and up_v
+  * is 1 if each scanline has two rows (a progressive picture). */
+ const unsigned up_h = Upscale && !(HRes & 0x2);
+ const unsigned up_v = espec->LineDouble;
+ const uint16_t out_line = line << up_v;
+ const unsigned wide = up_h | ((HRes & 0x2) >> 1);
+ const int32_t tvdw = ((!CorrectAspect || Clock28M) ? 352 : 330) << wide;
  const unsigned rbg_w = ((HRes & 0x1) ? 352 : 320);
  const unsigned w = ((HRes & 0x1) ? 352 : 320) << ((HRes & 0x2) >> 1);
- const int32_t tvxo = ((int32_t)(0) > (int32_t)((int32_t)(tvdw - w) >> 1) ? (int32_t)(0) : (int32_t)((int32_t)(tvdw - w) >> 1));
+ const unsigned mix_w = w << up_h;
+ const int32_t tvxo = ((int32_t)(0) > (int32_t)((int32_t)(tvdw - mix_w) >> 1) ? (int32_t)(0) : (int32_t)((int32_t)(tvdw - mix_w) >> 1));
+ /* How many rows are mixed. A second row that equals the first is copied. */
+ unsigned rows = 1;
+ /* Whether the second row of NBG0 and of NBG1 differs from the first. */
+ bool nbg_row1[2] = { false, false };
  uint32_t back_rgb24;
  uint32_t border_ncf;
  uint32_t *target = MDFN_Surface_Line(espec->surface, out_line, SpillRow);
@@ -4575,27 +4950,29 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
   * frontend-lent window's width otherwise. */
  int32_t cw = espec->surface->w;
 
- // Invalidate LB clean flags whenever w changes -- a flag means
- // "buffer is zero in [0, LB_cleaned_w)", and after a width change
- // a flag of true would falsely cover stale memory in
- // [LB_cleaned_w, w). Cheap (one compare + five byte stores in the
+ // Invalidate LB clean flags whenever the mixed width changes -- a
+ // flag means "buffer is zero in [0, LB_cleaned_w)", and after a
+ // width change a flag of true would falsely cover stale memory in
+ // [LB_cleaned_w, mix_w). Cheap (one compare + five byte stores in the
  // rare miss case) and runs once per DrawLine.
- if(MDFN_UNLIKELY(w != LB_cleaned_w))
+ if(MDFN_UNLIKELY(mix_w != LB_cleaned_w))
  {
   LB_clean_rbg0    = false;
   LB_clean_nbg[0]  = false;
   LB_clean_nbg[1]  = false;
   LB_clean_nbg[2]  = false;
   LB_clean_nbg[3]  = false;
-  LB_cleaned_w     = w;
+  LB_cleaned_w     = mix_w;
  }
 
  espec->LineWidths[out_line] = tvdw;
 
+ int32_t tadj = 0;
+
  if(!ShowHOverscan)
  {
   const int32_t ntdw = tvdw * 1024 / 1056;
-  const int32_t tadj = ((int32_t)(0) > (int32_t)(espec->DisplayRect.x - ((tvdw - ntdw) >> 1)) ? (int32_t)(0) : (int32_t)(espec->DisplayRect.x - ((tvdw - ntdw) >> 1)));
+  tadj = ((int32_t)(0) > (int32_t)(espec->DisplayRect.x - ((tvdw - ntdw) >> 1)) ? (int32_t)(0) : (int32_t)(espec->DisplayRect.x - ((tvdw - ntdw) >> 1)));
 
   assert((tvdw + tadj) <= 704);
 
@@ -4814,6 +5191,25 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
   //  has no user-layer-mask UI; the bit was always set, so the else
   //  was always dead.  Sprite draw runs unconditionally now.)
   MakeSpriteCCLUT();
+
+  /* If the line has VDP1's 2x rows, the sprite layer is drawn from them, after
+   * the other layers. On a 640 or 704 wide line, an 8 bpp framebuffer is
+   * doubled only in height, and a 16 bpp one fills the line only at 2x. */
+  const bool spr_hires8 = LIB[vdp2_line].vdp1_hires8;
+  const bool spr_up = Upscale && LIB[vdp2_line].vdp1_up_valid && (up_h ? !spr_hires8 : (!spr_hires8 || up_v));
+  /* The layers that are drawn on the line, as WinUp_Apply takes them. */
+  unsigned layers = ((BGON & 0x10) ? (1U << WINLAYER_RBG0) : 0) | ((BGON & 0x20) ? (1U << WINLAYER_NBG0) : 0);
+  /* Whether a layer's window reads the sprite window bits. */
+  bool spr_win = (WinControl[WINLAYER_CC] & 0x20);
+
+  for(unsigned n = 0; n <= WINLAYER_RBG0; n++)
+   spr_win |= (bool)(WinControl[n] & 0x20);
+
+  WinUp = spr_up && (SPCTL_Low & 0x10) && spr_win;
+
+  /* The native sprite dots. With 2x rows, only a window that is applied before
+   * those are drawn reads them: a layer's, or the rotation parameter window. */
+  if(!spr_up || (spr_win && !WinUp) || ((BGON & 0x30) && (WinControl[WINLAYER_ROTPARAM] & 0x20)))
   {
    const bool use_vdp1_alt = (ConsumerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE) && espec->InterlaceOn && (InterlaceMode == IM_DOUBLE) && field && LIB[vdp2_line].vdp1_alt_valid;
    DrawSpriteData[(HRes & 0x2) >> 0x1][(SDCTL >> 8) & 0x1][SPCTL_Low](use_vdp1_alt ? LIB[vdp2_line].vdp1_line_alt : LIB[vdp2_line].vdp1_line, use_vdp1_alt ? LIB[vdp2_line].vdp1_alt_hires8 : LIB[vdp2_line].vdp1_hires8, w);
@@ -4866,9 +5262,45 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
    // commit b9f8b4e doesn't apply to LB.lc.
    if(LineColorEn)
     MDFN_FastArraySet(LB.lc, CurLCColor & 0x7F, w);
-   SetupRotVars(LIB[vdp2_line].rv, rbg_w);
+   {
+    const unsigned phases = Upscale ? (2U << up_v) : 1U;
+    const bool dot_lc = LineColorEn && ((KTCTL[0] | KTCTL[1]) & 0x10);
+
+    for(unsigned phase = 0; phase < phases; phase++)
+    {
+     if(Upscale)
+      RBGUp_Setup(LIB[vdp2_line].rv, rbg_w, phase);
+     else
+      SetupRotVars(LIB[vdp2_line].rv, rbg_w, 0);
+
+     if(!phase && dot_lc)
+     {
+      if(HRes & 0x2)
+       DOUBLEIZE_U8(LB.lc, rbg_w);
+
+      /* The later phases overwrite LB.lc, so save the values of phase 0. */
+      if(Upscale)
+       memcpy(RBGUp_LC, LB.lc, w);
+     }
+
+     if(Upscale)
+      DrawRBGLayers((phase && RBGUp_Mosaic(0)) ? NULL : RBGUp_Phase[0][phase], (phase && RBGUp_Mosaic(1)) ? NULL : RBGUp_Phase[1][phase], rbg_w, true);
+     else
+      DrawRBGLayers(LB.rbg0, LB.nbg[0] + 8, rbg_w, false);
+    }
+
+    if(Upscale)
+    {
+     RBGUp_Row(rbg_w, 0);
+
+     if(dot_lc)
+      memcpy(LB.lc, RBGUp_LC, w);
+
+     rows = 1U << up_v;
+    }
+   }
    // SetupRotVars writes LB.rotabsel / LB.rotv / LB.rotcoeff (and
-   // the MDFN_FastArraySet of LB.rotabsel further down inside the
+   // the MDFN_FastArraySet of LB.rotabsel inside DrawRBGLayers's
    // RBG1 branch likewise). All three of those scratch arrays
    // alias the start of LB.nbg[1] via the LB union -- they cover
    // the first ~1968 bytes, well past where MixIt reads at
@@ -4879,100 +5311,20 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
    // aliased rotabsel/rotv/rotcoeff bytes as nbg[1] pixel data --
    // the Sega Rally vertical-line regression cause.
    LB_clean_nbg[1] = false;
-   if(LineColorEn && (HRes & 0x2) && ((KTCTL[0] | KTCTL[1]) & 0x10))
-    DOUBLEIZE_U8(LB.lc, rbg_w);
 
-   // RBG0
    if(MDFN_LIKELY(BGON & 0x10))
-   {
-    const bool igntp = (BGON >> 12) & 1;
-    const bool bmen = (CHCTLB >> 9) & 1;
-    const unsigned colornum = ((unsigned)(4) < (unsigned)((CHCTLB >> 12) & 0x7) ? (unsigned)(4) : (unsigned)((CHCTLB >> 12) & 0x7));	// TODO: Test 5 ... 7
-    const unsigned priomode = (SFPRMD >> 8) & 0x3;
-    const unsigned ccmode = (CCCTL & 0x10) ? ((SFCCMD >> 8) & 0x3) : 0;
-    const uint32_t prio = RBG0PrioNum;
-    uint32_t pix_base_or;
-
-    pix_base_or = ((colornum >= 3) << PIX_ISRGB_SHIFT);
-    pix_base_or |= ((ColorOffsEn >> 4) & 1) << PIX_COE_SHIFT;
-    pix_base_or |= ((ColorOffsSel >> 4) & 1) << PIX_COSEL_SHIFT;
-    pix_base_or |= ((LineColorEn >> 4) & 1) << PIX_LCE_SHIFT;
-    pix_base_or |= RBG0CCRatio << PIX_CCRATIO_SHIFT;
-    pix_base_or |= (((CCCTL >> 12) & 0x7) == 0x1) << PIX_GRAD_SHIFT;
-    pix_base_or |= ((CCCTL >> 4) & 1) << PIX_LAYER_CCE_SHIFT;
-    pix_base_or |= ((SDCTL >> 4) & 1) << PIX_SHADEN_SHIFT;
-
-    if(ccmode == 0)
-     pix_base_or |= ((CCCTL >> 4) & 1) << PIX_CCE_SHIFT;
-
-    if(priomode >= 1)
-     pix_base_or |= ((prio &~ 1) << PIX_PRIO_SHIFT);
-    else
-     pix_base_or |= (prio << PIX_PRIO_SHIFT);
-
-    // ConstAB dispatch: when RPMD < 2, SetupRotVars filled
-    // LB.rotabsel[] uniformly with RPMD (see line 1899) and that value
-    // is < 2 so LB.rotv[const_ab] is always in-bounds. This covers the
-    // common 3D-game cases -- single rotation parameter, EffRPMD == 0
-    // (RBG1 forces this too) or 1. The variable-ab fallback handles
-    // RPMD == 2 (per-coefficient runtime switching) and RPMD == 3
-    // (window-decided), plus the pathological RPMD >= 2 with BGON&0x20
-    // case which was already producing rotabsel >= 2 in the existing
-    // path and tripping the same out-of-bounds on LB.rotv[2].
-    if(RPMD < 2)
-     DrawRBG_ConstAB[bmen][colornum][igntp][priomode % 3][ccmode](0, RPMD, LB.rbg0, rbg_w, pix_base_or);
-    else
-     DrawRBG[bmen][colornum][igntp][priomode % 3][ccmode](0, LB.rbg0, rbg_w, pix_base_or);
-    RBGPP(4, LB.rbg0, rbg_w);
     LB_clean_rbg0 = false;
-   }
    else if(!LB_clean_rbg0)
    {
-    MDFN_FastArraySet(LB.rbg0, 0, w);
+    MDFN_FastArraySet(LB.rbg0, 0, mix_w);
     LB_clean_rbg0 = true;
    }
 
-   // RBG1
    if(BGON & 0x20)
-   {
-    const bool igntp = (BGON >> 8) & 1;
-    const unsigned colornum = ((unsigned)(4) < (unsigned)((CHCTLA >> 4) & 0x7) ? (unsigned)(4) : (unsigned)((CHCTLA >> 4) & 0x7));	// TODO: Test 5 ... 7
-    const unsigned priomode = (SFPRMD >> 0) & 0x3;
-    const unsigned ccmode = (CCCTL & 0x01) ? ((SFCCMD >> 0) & 0x3) : 0;
-    const uint32_t prio = NBGPrioNum[0];
-    uint32_t pix_base_or;
-
-    pix_base_or = (false << PIX_ISRGB_SHIFT);
-    pix_base_or |= ((ColorOffsEn >> 0) & 1) << PIX_COE_SHIFT;
-    pix_base_or |= ((ColorOffsSel >> 0) & 1) << PIX_COSEL_SHIFT;
-    pix_base_or |= ((LineColorEn >> 0) & 1) << PIX_LCE_SHIFT;
-    pix_base_or |= NBGCCRatio[0] << PIX_CCRATIO_SHIFT;
-    pix_base_or |= (((CCCTL >> 12) & 0x7) == 0x2) << PIX_GRAD_SHIFT;
-    pix_base_or |= ((CCCTL >> 0) & 1) << PIX_LAYER_CCE_SHIFT;
-    pix_base_or |= ((SDCTL >> 0) & 1) << PIX_SHADEN_SHIFT;
-
-    if(ccmode == 0)
-     pix_base_or |= ((CCCTL >> 0) & 1) << PIX_CCE_SHIFT;
-
-    if(priomode >= 1)
-     pix_base_or |= ((prio &~ 1) << PIX_PRIO_SHIFT);
-    else
-     pix_base_or |= (prio << PIX_PRIO_SHIFT);
-
-    MDFN_FastArraySet(LB.rotabsel, 1, rbg_w);
-    // RBG1 always uses rotation parameter B (ab == 1) -- the
-    // MDFN_FastArraySet above pins rotabsel uniformly to 1, so this is
-    // an unconditional ConstAB dispatch. Pre-fill kept anyway because
-    // a future change to make RBGPP read rotabsel beyond w would
-    // otherwise see stale content; T_DrawRBG_CAB only writes the [0,w)
-    // range like its variable-ab sibling.
-    DrawRBG_ConstAB[false][colornum][igntp][priomode % 3][ccmode](1, 1, LB.nbg[0] + 8, rbg_w, pix_base_or);
-    RBGPP(0, LB.nbg[0] + 8, rbg_w);
     LB_clean_nbg[0] = false;
-   }
    else if((BGON & 0x20) && !LB_clean_nbg[0])
    {
-    MDFN_FastArraySet(LB.nbg[0] + 8, 0, w);
+    MDFN_FastArraySet(LB.nbg[0] + 8, 0, mix_w);
     LB_clean_nbg[0] = true;
    }
   }
@@ -4984,7 +5336,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
     MDFN_FastArraySet(LB.lc, CurLCColor & 0x7F, w);
    if(!LB_clean_rbg0)
    {
-    MDFN_FastArraySet(LB.rbg0, 0, w);
+    MDFN_FastArraySet(LB.rbg0, 0, mix_w);
     LB_clean_rbg0 = true;
    }
   }
@@ -5062,6 +5414,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
      ccmode = (SFCCMD >> (n << 1)) & 0x3;
      if(!((CCCTL >> n) & 1))
       ccmode = 0;
+     layers |= 1U << n;
      //
      //
      const uint32_t prio = NBGPrioNum[n];
@@ -5084,6 +5437,15 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
      else
       pix_base_or |= (prio << PIX_PRIO_SHIFT);
 
+     if(Upscale && n < 2 && !(n == 1 && exbg) && NBGUp_Zoomed(n))
+     {
+      nbg_row1[n] = NBGUp_Draw(DrawNBG[bmen][colornum][igntp][priomode % 3][ccmode], n, w, pix_base_or, up_h, up_v);
+      if(nbg_row1[n])
+       rows = 2;
+      LB_clean_nbg[n] = false;
+      continue;
+     }
+
      if(n == 1 && exbg)
       DrawEXBG(LB.nbg[n] + 8, w, pix_base_or | (1U << PIX_ISRGB_SHIFT), vdp2_line, field);
      else if(n < 2)
@@ -5092,12 +5454,14 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
       DrawNBG23[colornum][igntp][priomode % 3][ccmode](n, LB.nbg[n] + 8, w, pix_base_or);
 
      ApplyHMosaic(n, LB.nbg[n] + 8, w);
-     ApplyWin(n, LB.nbg[n] + 8);
+     ApplyLayerWin(n, LB.nbg[n] + 8);
+     if(up_h)
+      DOUBLEIZE_U64(LB.nbg[n] + 8, w);
      LB_clean_nbg[n] = false;
     }
     else if(!LB_clean_nbg[n])
     {
-     MDFN_FastArraySet(LB.nbg[n] + 8, 0, w);
+     MDFN_FastArraySet(LB.nbg[n] + 8, 0, mix_w);
      LB_clean_nbg[n] = true;
     }
    }
@@ -5109,19 +5473,106 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
   //
   //
   // Apply window to sprite linebuffer after BG layers have windows applied.
+  const unsigned spr_table = spr_hires8 ? 1 : 0;
+  uint16_t (*const up_line)[704] = LIB[vdp2_line].vdp1_up;
+  uint16_t win_x[2][2];
+
+  for(unsigned d = 0; d < 2; d++)
+  {
+   win_x[d][0] = Window[d].CurXStart;
+   win_x[d][1] = Window[d].CurXEnd;
+  }
+
+  if(spr_up)
+  {
+   if(up_h)
+   {
+    for(unsigned d = 0; d < 2; d++)
+    {
+     Window[d].CurXStart = win_x[d][0] << 1;
+     Window[d].CurXEnd = (win_x[d][1] << 1) | 1;
+    }
+
+    for(unsigned piece = 0; piece < 5; piece++)
+     WinPieces[piece] <<= 1;
+   }
+
+   /* In an interlaced picture each field shows its own row, even if the native
+    * fields are the same. */
+   DrawSpriteData[spr_table][(SDCTL >> 8) & 0x1][SPCTL_Low](up_line[!up_v && field], spr_hires8, mix_w);
+
+   if(up_v && memcmp(up_line[0], up_line[1], (mix_w >> spr_table) * sizeof(uint16_t)))
+    rows = 2;
+  }
+
+  /* Layers whose two rows differ only by the window. */
+  const unsigned win_kept = (WinUp && rows == 2) ? (layers & 0xF & ~(((BGON & 0x20) ? 1U : 0) | (nbg_row1[0] ? 1U : 0) | (nbg_row1[1] ? 2U : 0))) : 0;
+
+  if(WinUp)
+  {
+   for(unsigned n = 0; n < 4; n++)
+   {
+    if((win_kept >> n) & 1)
+     memcpy(WinUp_Layer[n], LB.nbg[n] + 8, mix_w * sizeof(uint64_t));
+   }
+
+   WinUp_Apply(layers);
+  }
+
   ApplyWin(WINLAYER_SPRITE, LB.spr);
 
-  /* Output pixels of the mixed span that fit the row. */
-  const int32_t ow = (cw - tvxo) < (int32_t)w ? ((cw > tvxo) ? (cw - tvxo) : 0) : (int32_t)w;
-
-  //
-  for(int32_t i = 0; i < tvxo && i < cw; i++)
-   target[i] = border_ncf;
-
-  for(int32_t i = tvxo + w; i < cw; i++)
-   target[i] = border_ncf;
-
+  if(up_h)
   {
+   if(!spr_up)
+    DOUBLEIZE_U64(LB.spr, w);
+   if(LineColorEn)
+    DOUBLEIZE_U8(LB.lc, w);
+  }
+
+  /* Output pixels of the mixed span that fit the row. */
+  const int32_t ow = (cw - tvxo) < (int32_t)mix_w ? ((cw > tvxo) ? (cw - tvxo) : 0) : (int32_t)mix_w;
+
+  for(unsigned row = 0; row < rows; row++)
+  {
+   if(row)
+   {
+    /* Without the windows, only these layers can differ from the first row. */
+    if(spr_up)
+     DrawSpriteData[spr_table][(SDCTL >> 8) & 0x1][SPCTL_Low](up_line[1], spr_hires8, mix_w);
+
+    for(unsigned n = 0; n < 2; n++)
+    {
+     if(nbg_row1[n])
+      NBGUp_ShowRow1(n, w, up_h);
+    }
+
+    if(BGON & 0x30)
+     RBGUp_Row(rbg_w, 1);
+
+    if(WinUp)
+    {
+     for(unsigned n = 0; n < 4; n++)
+     {
+      if((win_kept >> n) & 1)
+       memcpy(LB.nbg[n] + 8, WinUp_Layer[n], mix_w * sizeof(uint64_t));
+     }
+
+     WinUp_Apply(layers);
+    }
+
+    if(spr_up)
+     ApplyWin(WINLAYER_SPRITE, LB.spr);
+
+    target = MDFN_Surface_Line(espec->surface, out_line + 1, SpillRow) + tadj;
+   }
+
+   //
+   for(int32_t i = 0; i < tvxo && i < cw; i++)
+    target[i] = border_ncf;
+
+   for(int32_t i = tvxo + mix_w; i < cw; i++)
+    target[i] = border_ncf;
+
    const bool rbgdualen = ((BGON & 0x30) == 0x30);
    unsigned special = MIXIT_SPECIAL_NONE;
    const bool CCRTMD = (bool)(CCCTL & 0x0200);
@@ -5150,6 +5601,7 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
     if(CRAM_Mode)
      special = MIXIT_SPECIAL_HIRES_CRAM12;
    }
+   BlurStep = 1U << up_h;
    MixIt[rbgdualen][special][CCRTMD][CCMD](target + tvxo, vdp2_line, ow, back_rgb24, blursrc);
    // RGB-to-output byte-swap now folded into MixIt's terminal store
    // (single bswap+shr per pixel at a register that already holds the
@@ -5169,8 +5621,14 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
    if(VDP1_MeshImproved)
    {
     const bool use_vdp1_alt = (ConsumerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE) && espec->InterlaceOn && (InterlaceMode == IM_DOUBLE) && field && LIB[vdp2_line].vdp1_alt_valid;
-    ApplyMeshOverlay(target + tvxo, use_vdp1_alt ? LIB[vdp2_line].vdp1_mesh_line_alt : LIB[vdp2_line].vdp1_mesh_line, LIB[vdp2_line].vdp1_winprio, ow, (HRes & 0x2) >> 1);
+    ApplyMeshOverlay(target + tvxo, use_vdp1_alt ? LIB[vdp2_line].vdp1_mesh_line_alt : LIB[vdp2_line].vdp1_mesh_line, LIB[vdp2_line].vdp1_winprio, ow, wide);
    }
+  }
+
+  for(unsigned d = 0; d < 2; d++)
+  {
+   Window[d].CurXStart = win_x[d][0];
+   Window[d].CurXEnd = win_x[d][1];
   }
   //
   //
@@ -5192,12 +5650,30 @@ static NO_INLINE void DrawLine(const uint16_t out_line, const uint16_t vdp2_line
  //
  //
  //
+ if(up_v)
+  espec->LineWidths[out_line + 1] = espec->LineWidths[out_line];
+
  if(DoHBlend)
  {
-  espec->LineWidths[out_line] = ApplyHBlend(MDFN_Surface_Line(espec->surface, out_line, SpillRow) + espec->DisplayRect.x, espec->LineWidths[out_line], espec->surface->w - espec->DisplayRect.x);
+  for(unsigned row = 0; row < rows; row++)
+  {
+   espec->LineWidths[out_line + row] = ApplyHBlend(MDFN_Surface_Line(espec->surface, out_line + row, SpillRow) + espec->DisplayRect.x, espec->LineWidths[out_line + row], espec->surface->w - espec->DisplayRect.x, wide);
 
-  // Kind of late, but meh. ;p
-  assert((espec->DisplayRect.x + espec->LineWidths[out_line]) <= 704);
+   // Kind of late, but meh. ;p
+   assert((espec->DisplayRect.x + espec->LineWidths[out_line + row]) <= 704);
+  }
+ }
+
+ /* At 2x, show the first row twice if no layer has a different second row. */
+ if(up_v && rows == 1)
+ {
+  const int32_t row_pix = espec->DisplayRect.x + espec->LineWidths[out_line];
+  const int32_t copy_pix = row_pix < espec->surface->w ? row_pix : espec->surface->w;
+  const uint32_t* src_row = MDFN_Surface_Line(espec->surface, out_line, SpillRow);
+  uint32_t* dst_row = MDFN_Surface_Line(espec->surface, out_line + 1, SpillRow);
+
+  if(src_row != dst_row)
+   memcpy(dst_row, src_row, (size_t)copy_pix * sizeof(uint32_t));
  }
 
  //
@@ -5661,10 +6137,13 @@ void VDP2REND_StartFrame(struct EmulateSpecStruct* espec_arg, const bool clock28
  else
   espec->InterlaceOn = false;
 
+ Upscale = UpscaleNext;
+ espec->LineDouble = Upscale && !espec->InterlaceOn;
+
  espec->DisplayRect.x = (ShowHOverscan ? 0 : 10);
- espec->DisplayRect.y = LineVisFirst << espec->InterlaceOn;
+ espec->DisplayRect.y = LineVisFirst << (espec->InterlaceOn || espec->LineDouble);
  espec->DisplayRect.w = 0;
- espec->DisplayRect.h = (LineVisLast + 1 - LineVisFirst) << espec->InterlaceOn;
+ espec->DisplayRect.h = (LineVisLast + 1 - LineVisFirst) << (espec->InterlaceOn || espec->LineDouble);
 }
 
 void VDP2REND_EndFrame(void)
@@ -5685,14 +6164,15 @@ void VDP2REND_EndFrame(void)
 
  if(NextOutLine < VisibleLines)
  {
-  const bool progressive = (ProducerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE && espec->InterlaceOn);
+  /* Whether this frame has both rows of a scanline. */
+  const bool two_rows = espec->LineDouble || (ProducerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE && espec->InterlaceOn);
   /* Black the row out to the surface's width: a frontend-lent window
    * holds no earlier frame to fall back on. */
   const int32_t fill = espec->surface->w;
 
   do
   {
-   if(progressive)
+   if(two_rows)
    {
     for(unsigned f = 0; f < 2; f++)
     {
@@ -5814,6 +6294,11 @@ void VDP2REND_SetDeinterlaceMode(unsigned mode)
   ConsumerDeinterlaceMode = mode;
  else
   WWQ(COMMAND_SET_DEINT_MODE, mode, 0);
+}
+
+void VDP2REND_SetUpscale(bool enabled)
+{
+ UpscaleNext = enabled;
 }
 
 void VDP2REND_Write8_DB(uint32_t A, uint16_t DB)

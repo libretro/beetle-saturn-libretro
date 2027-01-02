@@ -134,5 +134,8 @@ int32_t VDP1_CMD_Line(const uint16_t* cmd_data)
  PrimData.iter             = 0;
  PrimData.need_line_resume = false;
 
+ if(VDP1_UpEnabled)
+  VDP1_Up_Line(cmd_data);
+
  return 1;
 }
