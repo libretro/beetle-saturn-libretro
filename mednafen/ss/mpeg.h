@@ -328,8 +328,8 @@ enum
 
  MPEG_TRP_DFL = 0x00, /* no luminance keying   */
  MPEG_TRP_64  = 0x01, /* key below luma 64     */
- MPEG_TRP_128 = 0x02, /* key below luma 128    */
- MPEG_TRP_256 = 0x03, /* key below luma 256    */
+ MPEG_TRP_96  = 0x02, /* key below luma 96     */
+ MPEG_TRP_128 = 0x03, /* key below luma 128    */
  MPEG_TRP_MASK = 0x03,
  MPEG_TRP_MAG = 0x04, /* enlarge the keyed region */
 
@@ -729,6 +729,12 @@ static INLINE int32_t MPEG_RatScale(uint16_t rat, int32_t dist)
       return dist;
 
    return (int32_t)(((int64_t)dist * den) / num);
+}
+
+/* Luma below which a trp field keys a pixel out, 0 for no keying. */
+static INLINE unsigned MPEG_TrpLevel(uint8_t trp)
+{
+   return (0x80604000U >> ((trp & MPEG_TRP_MASK) << 3)) & 0xFF;
 }
 
 /* Side of a mosaic block in pixels, for a moz_h or moz_v. */

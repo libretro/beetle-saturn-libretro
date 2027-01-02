@@ -1413,8 +1413,8 @@ int main(void)
       expect_eq("soften v",      d->soft_v, MPEG_SOFT_ON);
 
       /* No change in every byte but the soften ones, as MPG_WnSetSoft
-         sends it.  Stored as a value, the key's would hide the whole
-         picture. */
+         sends it.  Stored as a value, the key's would hide the darker
+         half of the picture. */
       Cmd(MPEG_CMD_SET_VIDEOEFF, 0, 0xFFFF, 0xFFFF, 0x0000);
 
       expect_eq("interpolation kept", d->itp,    MPEG_ITP_CH);
@@ -1433,6 +1433,15 @@ int main(void)
       expect_eq("mosaic v changed",            d->moz_v,  0x02);
       expect_eq("soften h on",                 d->soft_h, MPEG_SOFT_ON);
       expect_eq("soften v kept by bit 7",      d->soft_v, 0);
+
+      /* The key levels are 64, 96 and 128, and the enlarge bit is not
+         part of the level. */
+      expect_eq("no key",        MPEG_TrpLevel(MPEG_TRP_DFL), 0);
+      expect_eq("key below 64",  MPEG_TrpLevel(MPEG_TRP_64),  64);
+      expect_eq("key below 96",  MPEG_TrpLevel(MPEG_TRP_96),  96);
+      expect_eq("key below 128", MPEG_TrpLevel(MPEG_TRP_128), 128);
+      expect_eq("key level with enlarge",
+                MPEG_TrpLevel(MPEG_TRP_96 | MPEG_TRP_MAG), 96);
 
       /* The luma plane must track the decoded picture, since the
          luminance key thresholds on it and cannot recover it from the

@@ -2567,7 +2567,7 @@ static void DrawEXBG(uint64_t *bgbuf, const unsigned w, const uint32_t pix_base_
       const uint8_t *luma = EXBG.luma;
       const uint16_t *src = fb + (size_t)sy * MPEG_MAX_WIDTH;
       const uint8_t  *lsrc = luma ? (luma + (size_t)sy * EXBG.lpitch) : NULL;
-      const unsigned trp = ds->trp & MPEG_TRP_MASK;
+      const unsigned trp_level = lsrc ? MPEG_TrpLevel(ds->trp) : 0;
       const int16_t *col = EXBG_Cols(w, vdp2_hd);
 
       for(x = 0; x < w; x++)
@@ -2585,15 +2585,10 @@ static void DrawEXBG(uint64_t *bgbuf, const unsigned w, const uint32_t pix_base_
             disabled layer is represented, so lower-priority layers show
             through rather than the border colour. CDC_MPTRP_MAG, which
             dilates the keyed region, is not applied. */
-         if(trp != MPEG_TRP_DFL && lsrc)
+         if(trp_level && (unsigned)lsrc[sx] < trp_level)
          {
-            static const unsigned thresh[4] = { 0, 64, 128, 256 };
-
-            if((unsigned)lsrc[sx] < thresh[trp])
-            {
-               bgbuf[x] = 0;
-               continue;
-            }
+            bgbuf[x] = 0;
+            continue;
          }
 
          {
