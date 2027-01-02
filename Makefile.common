@@ -12,6 +12,17 @@ ifeq ($(NEED_THREADING), 1)
    FLAGS += -DWANT_THREADING -DHAVE_THREADS
 endif
 
+# The hardware renderers (rhi/)
+ifeq ($(RHI_OPENGL), 1)
+   FLAGS += -DRHI_OPENGL
+   SOURCES_C += $(CORE_DIR)/rhi/rhi_gl.c
+endif
+ifeq ($(RHI_VULKAN), 1)
+   FLAGS += -DRHI_VULKAN
+   SOURCES_C += $(CORE_DIR)/rhi/rhi_vulkan.c
+endif
+SOURCES_C += $(CORE_DIR)/rhi/rhi.c
+
 ifeq ($(NEED_DEINTERLACER), 1)
    FLAGS += -DNEED_DEINTERLACER
 endif

@@ -62,6 +62,14 @@ typedef struct EmulateSpecStruct
       InterlaceOn as an interlaced picture already has two rows. */
    bool LineDouble;
 
+   /* Set by the emulation code if it filled RhiFrame for this frame and
+      left the surface as it was. */
+   bool RhiMixed;
+
+   /* The frame a hardware renderer mixes (rhi/rhi.h), or NULL for the
+      surface's pixels.  Set by the driver code. */
+   const struct rhi_frame *RhiFrame;
+
    /* Skip rendering this frame if true.  Set by the driver code. */
    int skip;
 

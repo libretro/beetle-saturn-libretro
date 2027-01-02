@@ -55,6 +55,7 @@
 #include "calendar_rtc.h"
 #include "mednafen/ss/sh7095_jit.h"
 #include "input.h"
+#include "rhi/rhi.h"
 #include "disc.h"
 #include "link_sci.h"
 #include "mednafen/ss/sci_link.h"
@@ -162,6 +163,25 @@ extern MDFNGI EmulatedSS;
  * pulled in directly. */
 extern void VDP2_SetDeinterlaceMode(unsigned mode);
 extern void VDP2_SetUpscale(bool enabled);
+
+/* The hardware renderer of the "Renderer" option (rhi/rhi.h), or NULL for the
+ * software renderer. It is chosen when the content loads, as that is when
+ * the frontend is asked for its context. rhi_ready: the context is there and
+ * the renderer has started in it. */
+static const rhi_backend_t *rhi;
+static bool rhi_ready;
+
+static void rhi_context_reset(void)
+{
+   rhi_ready = rhi && rhi->reset(environ_cb, log_cb);
+}
+
+static void rhi_context_destroy(void)
+{
+   if (rhi)
+      rhi->destroy();
+   rhi_ready = false;
+}
 
 /* The 2x internal resolution option. The renderer applies it from the next
  * frame on. LineDouble in EmulateSpecStruct says whether a finished frame has
@@ -1264,6 +1284,21 @@ bool retro_load_game(const struct retro_game_info *info)
 
    alloc_surface();
 
+   {
+      struct retro_variable var = { "beetle_saturn_renderer", NULL };
+
+      rhi_ready = false;
+      rhi       = NULL;
+      if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+         rhi = rhi_select(var.value, environ_cb, log_cb);
+      /* A frontend without the context leaves the software renderer */
+      if (rhi && !rhi->setup(environ_cb, rhi_context_reset, rhi_context_destroy))
+      {
+         log_cb(RETRO_LOG_WARN, "[RHI] The frontend has no context for the \"%s\" renderer: using the software renderer.\n", rhi->name);
+         rhi = NULL;
+      }
+   }
+
 #ifdef NEED_DEINTERLACER
    PrevInterlaced = false;
    Deinterlacer_ClearState(&deint);
@@ -1418,8 +1453,9 @@ static MDFN_Surface *acquire_lent_surface(unsigned linevisfirst)
 {
    struct retro_framebuffer fb;
 
-   /* A frame that misses its loan's geometry is duped. */
-   if (!surf || !environ_cb || !libretro_can_dupe || current_frame_is_sim)
+   /* A frame that misses its loan's geometry is duped. A hardware renderer
+    * draws in the frontend's target, not in its memory. */
+   if (!surf || !environ_cb || !libretro_can_dupe || current_frame_is_sim || rhi)
       return NULL;
    if (last_frame_interlaced && (!last_frame_settled || !interlace_lendable()))
       return NULL;
@@ -1547,6 +1583,10 @@ void retro_run(void)
    spec.LineWidths = rects;
    spec.SoundBufSize = 0;
    VDP2REND_SetActiveArea(active_area);
+   /* The frame the hardware renderer mixes. A light gun's crosshair is drawn
+    * in the surface's pixels, so its frames are mixed in software. */
+   if (rhi_ready && !current_frame_is_sim && !input_has_gun())
+      spec.RhiFrame = rhi->frame_begin();
 
    EmulateSpecStruct *espec = (EmulateSpecStruct*)&spec;
 
@@ -1650,7 +1690,22 @@ void retro_run(void)
          active_area ? (int)linevisfirst
                      : (int)(cur_height >> spec.LineDouble) - 240);
 
-   if (lent)
+   if (rhi)
+   {
+      /* Nothing to show without the context, or for a frame nobody sees */
+      if (rhi_ready && !current_frame_is_sim)
+      {
+         rhi_present_t present;
+
+         present.pixels = spec.RhiMixed ? NULL : surf->pixels;
+         present.origin = RHI_PACK(overscan_mask, linevisfirst << (PrevInterlaced || spec.LineDouble));
+         present.size   = RHI_PACK(game_width, game_height);
+         rhi->present(&present);
+         fb = RETRO_HW_FRAME_BUFFER_VALID;
+      }
+      video_cb(fb, game_width, game_height, 0);
+   }
+   else if (lent)
    {
       /* Back as lent, or not at all: a frame at another geometry than
        * the loan's is a dupe. */

@@ -777,6 +777,19 @@ void input_init(void)
 	}
 }
 
+/* Whether a port has a light gun, whose crosshair is drawn over the picture */
+bool input_has_gun(void)
+{
+	unsigned i;
+
+	for ( i = 0; i < MAX_CONTROLLERS; i++ )
+	{
+		if ( input_type[ i ] == RETRO_DEVICE_SS_GUN_JP || input_type[ i ] == RETRO_DEVICE_SS_GUN_US )
+			return true;
+	}
+	return false;
+}
+
 void input_set_geometry(unsigned height, int y_offset)
 {
 	geometry_height = height;

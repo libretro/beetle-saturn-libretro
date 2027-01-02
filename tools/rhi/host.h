@@ -1,0 +1,29 @@
+/* A stand-in for the frontend's side of a hardware context, for the tests of
+ * rhi/: it makes a context that draws in memory, answers the environment
+ * calls a backend makes, and reads the picture back.
+ *
+ * The apis: "gl" (OpenGL 3.3 core), "gl2" and "gl1" (the same library saying
+ * it is OpenGL 2.1 and 1.4, for the tiers below the mix), and "vulkan". They
+ * are Mesa's software rasterizers, so a test needs no GPU.
+ */
+#ifndef RHI_TEST_HOST_H
+#define RHI_TEST_HOST_H
+
+#include <stdint.h>
+#include <boolean.h>
+#include <libretro.h>
+
+/* False if the api is not there */
+bool host_open(const char *api);
+void host_close(void);
+
+/* The retro_environment_t a backend is given */
+bool host_environment(unsigned cmd, void *data);
+
+/* After the backend's present: the target's pixels, XRGB8888, top row first,
+ * in rows of width pixels. NULL if they cannot be read. */
+const uint32_t *host_read(unsigned width, unsigned height);
+
+void host_log(enum retro_log_level level, const char *fmt, ...);
+
+#endif

@@ -48,6 +48,40 @@ ever edited in this core.
   core has no implicit-declaration warning: GCC 14 makes it an error, and
   older compilers cut the returned pointer to an int.
 
+## The hardware renderers
+
+`rhi/` is what the "Renderer" option draws through when it is not Software.
+`rhi/rhi.h` says what a backend is and the order of a frame.
+
+- **The software renderer is the reference and the default.** VDP2's layers
+  are drawn by the CPU for every renderer. A hardware renderer is given the
+  line buffers' dots as they are (`RhiStoreRow` in `vdp2_render.c`) and mixes
+  them in `rhi/shaders/mix.frag`, which is `MixIt` with the same integers. A
+  mixed frame is the software renderer's in every pixel: a change to `MixIt`
+  is made in `mix.frag` too, and `tools/rhi/test.sh` holds the two together.
+- **Integers only in the mix.** No filtering, no normalized texture, no blend
+  state, no sRGB target. A context without integers in its shaders does not
+  mix: it shows the software renderer's frames (the tiers of `rhi_gl.c`).
+- **What the mix has no form of is mixed in software**, a frame at a time
+  (`VDP2REND_StartFrame`), and shown through the backend. Nothing is
+  approximated.
+- **One backend table, each backend self-contained.** A backend keeps its
+  state in statics and takes nothing from another. No file of `rhi/` includes
+  a system's graphics header or links its library: the functions are the
+  frontend's.
+- **No shader compiler in the core.** Shaders are written once, as Vulkan
+  GLSL in `rhi/shaders/`, and `tools/rhi/regen.sh` makes the headers the core
+  is built with (`RSLC_DIR=<RetroArch>/libretro-common sh tools/rhi/regen.sh`,
+  and `... regen.sh check` to see that they are current). A changed shader
+  and its headers go in together.
+- **Nothing built or allocated in a frame.** Programs, textures and the lent
+  frame's memory are made when the context comes (`reset`).
+- **The render thread only writes the lent frame.** Every call of the
+  graphics API is on the thread that calls `retro_run`.
+- **A backend comes with its host.** `tools/rhi/host.h` is the frontend's side
+  of a context that draws in memory, so that `tools/rhi/test.sh` runs every
+  backend without its hardware.
+
 ## Tests
 
 - `python3 tools/check_lockfree.py` - builds the core and runs the CD
@@ -69,6 +103,11 @@ ever edited in this core.
   pinned iteration counts must not move. Any change to the SH-2's timing
   or to its multiplier, MACH/MACL or PR instructions, in the interpreter
   or the JIT, runs it; a timing change that is meant updates `EXPECT`.
+- `sh tools/rhi/test.sh` - the hardware renderers, needing no GPU, BIOS or
+  content: VDP2 in random states mixed by each backend against the software
+  mix, every pixel, and the core's own picture on a stand-in BIOS with each
+  renderer against the software renderer's, at 1x and 2x. Any change to
+  `rhi/`, to `MixIt` or to what `DrawLine` hands it runs it.
 - `sh tools/vdp2_slot_test.sh` - NBG0's bitmap reads by VRAM cycle
   pattern slot, needing no BIOS or content: tools/vdp2_slot_bios.s shows
   a bitmap across VRAM-A and VRAM-B with each bank's reads in different

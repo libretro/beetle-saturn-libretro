@@ -20,6 +20,7 @@ void input_init_env( retro_environment_t environ_cb );
 
 void input_init(void);
 
+bool input_has_gun(void);
 void input_set_geometry(unsigned height, int y_offset);
 
 void input_set_env( retro_environment_t environ_cb );

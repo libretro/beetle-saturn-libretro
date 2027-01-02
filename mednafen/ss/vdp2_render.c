@@ -31,6 +31,7 @@
 #include "vdp2_common.h"
 #include "vdp2_render.h"
 #include "mpeg.h"
+#include "../../rhi/rhi.h"
 
 #include <retro_timers.h>
 #include <rthreads/rthreads.h>
@@ -158,6 +159,11 @@ static bool ProgressiveLineStateValid[2];
  * current frame's value, set with espec in VDP2REND_StartFrame. */
 static bool UpscaleNext;
 static bool Upscale;
+
+/* The frame a hardware renderer mixes, where the rows' layers go in place of
+ * MixIt's pixels (RhiStoreRow), or NULL. Set with espec in
+ * VDP2REND_StartFrame. */
+static const rhi_frame_t* RhiFrame;
 
 /* Distance between two native dots in mixed pixels, for the gradation blur. */
 static unsigned BlurStep = 1;
@@ -4222,6 +4228,31 @@ static MDFN_FORCE_INLINE uint32_t MixIt_coloroffs_rgb24(uint32_t rgb_tmp,
 #endif
 }
 
+/* The back screen's dot, and the low word of the line colour screen's. */
+static INLINE uint64_t MixIt_BackPix(const uint32_t back_rgb24)
+{
+ uint64_t back_pix = (uint64_t)back_rgb24 << PIX_RGB_SHIFT;
+
+ back_pix |= 1U << PIX_ISRGB_SHIFT;
+ back_pix |= ((ColorOffsEn >> 5) & 1) << PIX_COE_SHIFT;
+ back_pix |= ((ColorOffsSel >> 5) & 1) << PIX_COSEL_SHIFT;
+ back_pix |= ((SDCTL >> 5) & 1) << PIX_SHADEN_SHIFT;
+ back_pix |= BackCCRatio << PIX_CCRATIO_SHIFT;
+
+ return back_pix;
+}
+
+static INLINE uint32_t MixIt_LinePixL(void)
+{
+ uint32_t line_pix_l = 0U << PIX_ISRGB_SHIFT;
+
+ line_pix_l |= LineColorCCRatio << PIX_CCRATIO_SHIFT;
+ line_pix_l |= ((CCCTL >> 5) & 1) << PIX_CCE_SHIFT;
+ line_pix_l |= ((CCCTL >> 5) & 1) << PIX_LAYER_CCE_SHIFT;
+
+ return line_pix_l;
+}
+
 /* T_MixIt: was `template<bool TA_rbgdualen, unsigned TA_Special,
  * bool TA_CCRTMD, bool TA_CCMD> static void T_MixIt(uint32_t*
  * target, const unsigned vdp2_line, const unsigned w, const
@@ -4249,25 +4280,11 @@ static MDFN_FORCE_INLINE uint32_t MixIt_coloroffs_rgb24(uint32_t rgb_tmp,
  /* A copy that the stores to target cannot change */                                                                                       \
  const unsigned blurstep = BlurStep;                                                                                                        \
                                                                                                                                            \
- uint32_t line_pix_l;                                                                                                                       \
- {                                                                                                                                          \
-  line_pix_l = 0U << PIX_ISRGB_SHIFT;                                                                                                       \
-  line_pix_l |= LineColorCCRatio << PIX_CCRATIO_SHIFT;                                                                                      \
-  line_pix_l |= ((CCCTL >> 5) & 1) << PIX_CCE_SHIFT;                                                                                        \
-  line_pix_l |= ((CCCTL >> 5) & 1) << PIX_LAYER_CCE_SHIFT;                                                                                  \
- }                                                                                                                                          \
+ const uint32_t line_pix_l = MixIt_LinePixL();                                                                                              \
                                                                                                                                            \
 /* */                                                                                                                                       \
 /* */                                                                                                                                       \
- uint64_t back_pix;                                                                                                                         \
- {                                                                                                                                          \
-  back_pix = (uint64_t)back_rgb24 << PIX_RGB_SHIFT;                                                                                         \
-  back_pix |= 1U << PIX_ISRGB_SHIFT;                                                                                                        \
-  back_pix |= ((ColorOffsEn >> 5) & 1) << PIX_COE_SHIFT;                                                                                    \
-  back_pix |= ((ColorOffsSel >> 5) & 1) << PIX_COSEL_SHIFT;                                                                                 \
-  back_pix |= ((SDCTL >> 5) & 1) << PIX_SHADEN_SHIFT;                                                                                       \
-  back_pix |= BackCCRatio << PIX_CCRATIO_SHIFT;                                                                                             \
- }                                                                                                                                          \
+ const uint64_t back_pix = MixIt_BackPix(back_rgb24);                                                                                       \
                                                                                                                                            \
  /* Loop-invariant layer base pointers, indexed by the same 0..7 layer
   * ids the priority bitboard produces.  DUALEN folds the disabled
@@ -4923,6 +4940,101 @@ static void NBGUp_ShowRow1(const unsigned n, const unsigned w, const unsigned up
   memcpy(line, s0, w * sizeof(uint64_t));
 }
 
+/* A row of RhiFrame with no picture: the border's colour from pixel x0 up to x1. */
+static void RhiStoreBlank(const unsigned row, const int32_t x0, const int32_t x1, const uint32_t border_rgb24)
+{
+ uint32_t* const line = RhiFrame->lines + (row * RHI_LINE_WORDS);
+
+ memset(line, 0, RHI_LINE_WORDS * sizeof(uint32_t));
+ line[RHI_LINE_BORDER_SPAN] = RHI_PACK(x0, (x1 > x0) ? x1 : x0);
+ line[RHI_LINE_FLAGS] = RHI_FLAG_VALID;
+ line[RHI_LINE_ROW] = row;
+ line[RHI_LINE_BORDER] = border_rgb24;
+}
+
+/* A row of RhiFrame that shows what another one does. */
+static void RhiStoreRepeat(const unsigned row, const unsigned from)
+{
+ memcpy(RhiFrame->lines + (row * RHI_LINE_WORDS), RhiFrame->lines + (from * RHI_LINE_WORDS), RHI_LINE_WORDS * sizeof(uint32_t));
+}
+
+/* A row of RhiFrame: the line buffers' dots as they are, for w pixels from
+ * pixel x on, and what MixIt takes for the line. The other arguments are
+ * those of the border and of MixIt's call. */
+static void RhiStoreRow(const unsigned row, const int32_t x, const int32_t w, const int32_t x0, const int32_t x1,
+			const uint32_t border_rgb24, const uint32_t back_rgb24,
+			const bool dualen, const unsigned special, const bool ccrtmd, const bool ccmd, const unsigned blur)
+{
+ /* blur: the layer CCCTL's gradation bits name, as MixIt's blurremap has them */
+ static const uint8_t blur_layer[8] = { RHI_LAYER_SPRITE, RHI_LAYER_RBG0, RHI_LAYER_NBG0, RHI_LAYER_SPRITE,
+					RHI_LAYER_NBG1, RHI_LAYER_NBG2, RHI_LAYER_NBG3, RHI_LAYER_SPRITE };
+ const rhi_frame_t* const f = RhiFrame;
+ const uint64_t* const src[6] = { LB.nbg[3] + 8, LB.nbg[2] + 8, LB.nbg[1] + 8, LB.nbg[0] + 8, LB.rbg0, LB.spr };
+ const bool clean[6] = { LB_clean_nbg[3], LB_clean_nbg[2], LB_clean_nbg[1], LB_clean_nbg[0], LB_clean_rbg0, false };
+ const uint64_t back_pix = MixIt_BackPix(back_rgb24);
+ uint32_t* const line = f->lines + (row * RHI_LINE_WORDS);
+ const size_t offs = (size_t)row * RHI_FRAME_W;
+ uint32_t flags = RHI_FLAG_VALID | special | (blur_layer[blur] << RHI_FLAG_BLUR_SHIFT);
+ unsigned layer;
+ int32_t i;
+
+ if(w > 0)
+ {
+  for(layer = 0; layer < 6; layer++)
+  {
+   /* A clean layer is all zeroes, which is what a layer the row does not have
+    * is mixed as. With RBG0 and RBG1 both on, NBG1 to NBG3 are not mixed, but
+    * the gradation can still read one. */
+   if(clean[layer] || (dualen && layer < 3 && !(special == MIXIT_SPECIAL_GRAD && blur_layer[blur] == layer)))
+    continue;
+
+#ifdef MSB_FIRST
+   for(i = 0; i < w; i++)
+    f->layer[layer][offs + i] = (src[layer][i] << 32) | (src[layer][i] >> 32);
+#else
+   memcpy(f->layer[layer] + offs, src[layer], (size_t)w * sizeof(uint64_t));
+#endif
+   flags |= 1U << (RHI_FLAG_LAYER_SHIFT + layer);
+  }
+
+  if(LineColorEn && special != MIXIT_SPECIAL_GRAD)
+  {
+   const uint32_t* const lclut = &ColorCache[CurLCColor &~ 0x7F];
+   uint64_t* const d = f->layer[RHI_LAYER_LINE_COLOUR] + offs;
+
+   for(i = 0; i < w; i++)
+#ifdef MSB_FIRST
+    d[i] = lclut[LB.lc[i]];
+#else
+    d[i] = (uint64_t)lclut[LB.lc[i]] << 32;
+#endif
+   flags |= 1U << (RHI_FLAG_LAYER_SHIFT + RHI_LAYER_LINE_COLOUR);
+  }
+ }
+
+ flags |= ccrtmd ? RHI_FLAG_CCRTMD : 0;
+ flags |= ccmd ? RHI_FLAG_CCMD : 0;
+ flags |= dualen ? RHI_FLAG_DUALEN : 0;
+ flags |= (BlurStep == 2) ? RHI_FLAG_BLUR_STEP2 : 0;
+
+ line[RHI_LINE_SPAN] = RHI_PACK(x, (w > 0) ? w : 0);
+ line[RHI_LINE_BORDER_SPAN] = RHI_PACK(x0, (x1 > x0) ? x1 : x0);
+ line[RHI_LINE_FLAGS] = flags;
+ line[RHI_LINE_ROW] = row;
+ line[RHI_LINE_BACK_LO] = (uint32_t)back_pix;
+ line[RHI_LINE_BACK_HI] = (uint32_t)(back_pix >> 32);
+ line[RHI_LINE_LC] = MixIt_LinePixL();
+ line[RHI_LINE_BORDER] = border_rgb24;
+ line[RHI_LINE_OFFS + 0] = (uint32_t)ColorOffs[0][0];
+ line[RHI_LINE_OFFS + 1] = (uint32_t)ColorOffs[0][1];
+ line[RHI_LINE_OFFS + 2] = (uint32_t)ColorOffs[0][2];
+ line[RHI_LINE_OFFS + 3] = (uint32_t)ColorOffs[1][0];
+ line[RHI_LINE_OFFS + 4] = (uint32_t)ColorOffs[1][1];
+ line[RHI_LINE_OFFS + 5] = (uint32_t)ColorOffs[1][2];
+ line[RHI_LINE_OFFS + 6] = 0;
+ line[RHI_LINE_OFFS + 7] = 0;
+}
+
 /* line: the scanline, or the scanline's row in an interlaced picture. */
 static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, const bool field)
 {
@@ -5041,8 +5153,13 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
 
  if(vdp2_line == 0xFFFF)
  {
-  for(int32_t i = 0; i < cw; i++)
-   target[i] = border_ncf;
+  if(RhiFrame)
+   RhiStoreBlank(out_line, tadj, tadj + cw, BorderMode ? back_rgb24 : 0);
+  else
+  {
+   for(int32_t i = 0; i < cw; i++)
+    target[i] = border_ncf;
+  }
  }
  else
  {
@@ -5564,13 +5681,6 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
     target = MDFN_Surface_Line(espec->surface, out_line + 1, SpillRow) + tadj;
    }
 
-   //
-   for(int32_t i = 0; i < tvxo && i < cw; i++)
-    target[i] = border_ncf;
-
-   for(int32_t i = tvxo + mix_w; i < cw; i++)
-    target[i] = border_ncf;
-
    const bool rbgdualen = ((BGON & 0x30) == 0x30);
    unsigned special = MIXIT_SPECIAL_NONE;
    const bool CCRTMD = (bool)(CCCTL & 0x0200);
@@ -5600,6 +5710,21 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
      special = MIXIT_SPECIAL_HIRES_CRAM12;
    }
    BlurStep = 1U << up_h;
+
+   /* A hardware renderer mixes the row itself. */
+   if(RhiFrame)
+   {
+    RhiStoreRow(out_line + row, tadj + tvxo, ow, tadj, tadj + cw, BorderMode ? back_rgb24 : 0, back_rgb24,
+		rbgdualen, special, CCRTMD, CCMD, (CCCTL >> 12) & 0x7);
+    continue;
+   }
+
+   for(int32_t i = 0; i < tvxo && i < cw; i++)
+    target[i] = border_ncf;
+
+   for(int32_t i = tvxo + mix_w; i < cw; i++)
+    target[i] = border_ncf;
+
    MixIt[rbgdualen][special][CCRTMD][CCMD](target + tvxo, vdp2_line, ow, back_rgb24, blursrc);
    // RGB-to-output byte-swap now folded into MixIt's terminal store
    // (single bswap+shr per pixel at a register that already holds the
@@ -5663,7 +5788,9 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
  }
 
  /* At 2x, show the first row twice if no layer has a different second row. */
- if(up_v && rows == 1)
+ if(up_v && rows == 1 && RhiFrame)
+  RhiStoreRepeat(out_line + 1, out_line);
+ else if(up_v && rows == 1)
  {
   const int32_t row_pix = espec->DisplayRect.x + espec->LineWidths[out_line];
   const int32_t copy_pix = row_pix < espec->surface->w ? row_pix : espec->surface->w;
@@ -6149,6 +6276,10 @@ void VDP2REND_StartFrame(struct EmulateSpecStruct* espec_arg, const bool clock28
  Upscale = UpscaleNext;
  espec->LineDouble = Upscale && !espec->InterlaceOn;
 
+ /* The frames a hardware renderer has no form of yet are mixed here. */
+ RhiFrame = (espec->InterlaceOn || DoHBlend || VDP1_MeshImproved) ? NULL : espec->RhiFrame;
+ espec->RhiMixed = (RhiFrame != NULL);
+
  espec->DisplayRect.x = (ShowHOverscan || ActiveArea) ? 0 : 10;
  espec->DisplayRect.y = LineVisFirst << (espec->InterlaceOn || espec->LineDouble);
  espec->DisplayRect.w = 0;
@@ -6234,7 +6365,10 @@ void VDP2REND_EndFrame(void)
      const uint16_t out_line = (NextOutLine << 1) | f;
      uint32_t* target = MDFN_Surface_Line(espec->surface, out_line, SpillRow);
 
-     MDFN_FastArraySet(target, MAKECOLOR(0, 0, 0, 0), fill);
+     if(RhiFrame)
+      RhiStoreBlank(out_line, 0, 0, 0);
+     else
+      MDFN_FastArraySet(target, MAKECOLOR(0, 0, 0, 0), fill);
      espec->LineWidths[out_line] = 4;
     }
    }
@@ -6247,7 +6381,10 @@ void VDP2REND_EndFrame(void)
      out_line = (out_line << 1) | espec->InterlaceField;
 
     target = MDFN_Surface_Line(espec->surface, out_line, SpillRow);
-    MDFN_FastArraySet(target, MAKECOLOR(0, 0, 0, 0), fill);
+    if(RhiFrame)
+     RhiStoreBlank(out_line, 0, 0, 0);
+    else
+     MDFN_FastArraySet(target, MAKECOLOR(0, 0, 0, 0), fill);
     espec->LineWidths[out_line] = 4;
    }
   } while(++NextOutLine < VisibleLines);

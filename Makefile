@@ -60,6 +60,13 @@ ifeq ($(HAVE_OPENGL),1)
    TARGET_NAME := mednafen_saturn_hw
 endif
 
+# The hardware renderers a build has: those a frontend of the platform can
+# give a context for. They take nothing to build or link but the core's own
+# files.
+ifneq (,$(filter unix win,$(platform)))
+   RHI_OPENGL ?= 1
+endif
+
 GIT_VERSION := " $(shell git rev-parse --short HEAD || echo unknown)"
 ifneq ($(GIT_VERSION)," unknown")
    CXXFLAGS += -DGIT_VERSION=\"$(GIT_VERSION)\"
