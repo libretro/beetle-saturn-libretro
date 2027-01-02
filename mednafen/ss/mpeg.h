@@ -760,11 +760,11 @@ static INLINE bool MPEG_MapRow(const MPEG_DisplayState *ds,
      + (int32_t)ds->ofs_y;
 
    /* Mosaic quantises the source coordinate before sampling, so a block
-      takes the colour of its top-left source pixel.  Quantise before the
+      takes the colour of its top-left source pixel.  A block side is a
+      power of two, so that is a mask.  Quantise before the
       range test, not after: a block whose origin is off the top of the
       picture has nothing to sample. */
-   if(ds->moz_v)
-      y -= y % MPEG_MozSize(ds->moz_v);
+   y &= -MPEG_MozSize(ds->moz_v);
 
    if(y < 0 || (uint32_t)y >= fh)
       return false;
@@ -784,8 +784,7 @@ static INLINE bool MPEG_MapCol(const MPEG_DisplayState *ds,
    v = (int32_t)ds->src_x + MPEG_RatScale(ds->rat_x, (int32_t)(x - ds->x))
      + (int32_t)ds->ofs_x;
 
-   if(ds->moz_h)
-      v -= v % MPEG_MozSize(ds->moz_h);
+   v &= -MPEG_MozSize(ds->moz_h);
 
    if(v < 0 || (uint32_t)v >= fw)
       return false;
