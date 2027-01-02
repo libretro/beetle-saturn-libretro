@@ -24,7 +24,6 @@
    the c->CS01_SetRW8W16 member call becoming a free-function call. */
 
 #include <stdint.h>
-#include <string.h>   /* memset (short-read zero-fill below) */
 #include <boolean.h>
 
 #include <streams/file_stream.h>
@@ -49,24 +48,15 @@ static MDFN_HOT void ROM_Read(uint32_t A, uint16_t *DB)
    *DB = *(uint16_t*)((uint8_t*)ROM + (A & ROM_Mask));
 }
 
-void CART_ROM_Init(struct CartInfo *c, RFILE *str, uint32_t size)
+bool CART_ROM_Init(struct CartInfo *c, RFILE *str, uint32_t size)
 {
    unsigned i;
 
-   /* ROM is a static module-scope array, so the very first load in a
-    * process is BSS-zeroed.  But RetroArch can reload (different)
-    * content without restarting, and on a short read here the unread
-    * tail would otherwise carry the previous game's bytes.  Detect
-    * any short / failed read and zero the buffer so subsequent
-    * byte-swap and SS_SetPhysMemMap install a known-blank region
-    * instead of stale data from a prior game.  CART_ROM_Init returns
-    * void (its only callers in cart.c are the KOF95 / ULTRAMAN / TEST
-    * slot paths, which do not check), so the cart slot is still installed
-    * -- just over zeros.  filestream_read returns bytes read (or a
-    * value < expected on EOF / short file / read error), so a single
-    * `!=` check covers every short-read variant. */
-   if(filestream_read(str, ROM, size) != size)
-      memset(ROM, 0, size);
+   /* A file shorter than the ROM is not the ROM: the slot is left
+    * as it was rather than mapped with part of a file, or with what
+    * a cart loaded before it left in the buffer. */
+   if(filestream_read(str, ROM, size) != (int64_t)size)
+      return false;
 
    for(i = 0; i < size / 2; i++)
    {
@@ -81,4 +71,5 @@ void CART_ROM_Init(struct CartInfo *c, RFILE *str, uint32_t size)
    ROM_Mask = (size - 1) & ~1U;
    SS_SetPhysMemMap(0x02000000, 0x03FFFFFF, ROM, size, false);
    CartInfo_CS01_SetRW8W16(c, 0x02000000, 0x03FFFFFF, ROM_Read, NULL, NULL);
+   return true;
 }

@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <boolean.h>
+#include <libretro.h>
 
 #include <streams/file_stream.h>
 
@@ -54,6 +55,8 @@
 #include "ss.h"   /* SS_EVENT_DISABLED_TS */
 
 struct CartInfo Cart;
+
+extern retro_log_printf_t log_cb;
 
 /* Were template<typename T> ... with T unused in the body; now a
    single function each. */
@@ -217,7 +220,8 @@ bool CART_Init(const int cart_type, const struct STVROMSource *rom_src, const ch
 
             if(fp)
             {
-               CART_ROM_Init(&Cart, fp, 0x200000);
+               if(!CART_ROM_Init(&Cart, fp, 0x200000))
+                  log_cb(RETRO_LOG_ERROR, "Cart ROM \"%s\" is smaller than 2MiB, left out.\n", path_cxx);
                filestream_close(fp);
             }
          }
@@ -262,7 +266,8 @@ bool CART_Init(const int cart_type, const struct STVROMSource *rom_src, const ch
             /* Optional: without the ROM the cart is only its ID */
             if(fp)
             {
-               CART_ROM_Init(&Cart, fp, 0x80000);
+               if(!CART_ROM_Init(&Cart, fp, 0x80000))
+                  log_cb(RETRO_LOG_ERROR, "Cart ROM \"%s\" is smaller than 512KiB, left out.\n", path_cxx);
                filestream_close(fp);
             }
          }

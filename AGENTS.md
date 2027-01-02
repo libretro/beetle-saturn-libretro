@@ -78,6 +78,12 @@ ever edited in this core.
   same bitmap written plainly and read in T0 T1. Halves of one split chip
   and the 352-wide cases read in place. Any change to how vdp2_render.c
   fetches NBG0's or NBG1's character or bitmap data runs it.
+- `sh tools/cart_rom_test.sh` - the cartridge ID and the ROM carts,
+  needing no BIOS or content: tools/cart_rom_bios.s reads the ID and the
+  cart ROM, as data and as code. No cart, the Test Cartridge with and
+  without its ROM and with the file cut short, and the 2 MiB King of
+  Fighters '95 ROM must each read as they should. Any change to cart.c,
+  cart/rom.c or a cart's ID runs it.
 - `sh tools/sched_exactness_test.sh GAME [FRAMES]` - the exact
   shortcuts: in ss.c the idle DMA polls and the sound event outside the
   event list, in scsp.inc the silent-slot path, in sh7095.inc the FRC
