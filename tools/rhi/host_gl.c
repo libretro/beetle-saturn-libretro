@@ -48,7 +48,7 @@ static bool vulkan;
 
 bool host_open(const char *api)
 {
-   int attribs[16], n = 0;
+   int attribs[16], n = 0, version_major, version_minor;
 
 #ifdef HOST_VULKAN
    vulkan = !strcmp(api, "vulkan");
@@ -59,17 +59,36 @@ bool host_open(const char *api)
    /* Mesa says the version it is told to: the tiers below the mix are
     * contexts of an older OpenGL to the backend */
    unsetenv("MESA_GL_VERSION_OVERRIDE");
+   unsetenv("MESA_EXTENSION_OVERRIDE");
+   version_minor = 3;
+   version_major = 3;
    if (!strcmp(api, "gl"))
+   {
       kind = RETRO_HW_CONTEXT_OPENGL_CORE;
+      /* (a 3.3 context is the newest the library has unless told so) */
+      setenv("MESA_EXTENSION_OVERRIDE", "-GL_ARB_buffer_storage", 1);
+   }
+   else if (!strcmp(api, "gl4"))
+   {
+      kind = RETRO_HW_CONTEXT_OPENGL_CORE;
+      version_major = 4;
+      version_minor = 5;
+   }
    else if (!strcmp(api, "gl2"))
    {
       kind = RETRO_HW_CONTEXT_OPENGL;
       setenv("MESA_GL_VERSION_OVERRIDE", "2.1", 1);
    }
+   else if (!strcmp(api, "glarb"))
+   {
+      kind = RETRO_HW_CONTEXT_OPENGL;
+      setenv("MESA_GL_VERSION_OVERRIDE", "1.4", 1);
+   }
    else if (!strcmp(api, "gl1"))
    {
       kind = RETRO_HW_CONTEXT_OPENGL;
       setenv("MESA_GL_VERSION_OVERRIDE", "1.4", 1);
+      setenv("MESA_EXTENSION_OVERRIDE", "-GL_ARB_fragment_program", 1);
    }
    else
       return false;
@@ -83,9 +102,9 @@ bool host_open(const char *api)
    if (kind == RETRO_HW_CONTEXT_OPENGL_CORE)
    {
       attribs[n++] = OSMESA_CONTEXT_MAJOR_VERSION;
-      attribs[n++] = 3;
+      attribs[n++] = version_major;
       attribs[n++] = OSMESA_CONTEXT_MINOR_VERSION;
-      attribs[n++] = 3;
+      attribs[n++] = version_minor;
    }
    attribs[n++] = 0;
 

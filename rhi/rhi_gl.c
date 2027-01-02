@@ -19,14 +19,23 @@
 */
 
 /*
-** One backend for every OpenGL the frontend can give, in three tiers that the
+** One backend for every OpenGL the frontend can give, in four tiers that the
 ** context's version picks (gl_tier):
 **
 **   mix    OpenGL 3.3 and OpenGL ES 3.0 on: shaders with integers, so frames
 **          are mixed (rhi/shaders/mix.frag).
 **   glsl   OpenGL 2.0 to 3.2 and OpenGL ES 2.0: a program that shows the
 **          software renderer's picture.
+**   arb    OpenGL 1.x with ARB_fragment_program: the same picture through
+**          an assembly program, which puts the bytes of a pixel in order (an
+**          OpenGL before 1.2 has no BGRA to be sent them as).
 **   fixed  OpenGL 1.x: the same picture on a textured quad, with no program.
+**
+** In the mix tier, OpenGL 4.4 (or ARB_buffer_storage) lends the frame as a
+** buffer that stays mapped: the render thread writes the layers' dots where
+** the GPU copies them from, and a fence says when they may be written
+** again. Without it the lent frame is memory of our own that is sent to the
+** textures when it is presented, one copy more.
 **
 ** The programs are built when the context comes, never in a frame. The
 ** functions are the frontend's (get_proc_address), and the few names of
@@ -55,6 +64,10 @@ typedef unsigned char GLubyte;
 typedef float         GLfloat;
 typedef char          GLchar;
 typedef ptrdiff_t     GLsizeiptr;
+typedef ptrdiff_t     GLintptr;
+typedef unsigned int  GLbitfield;
+typedef uint64_t      GLuint64;
+typedef void         *GLsync;
 
 #define GL_TRIANGLES              0x0004
 #define GL_QUADS                  0x0007
@@ -81,6 +94,7 @@ typedef ptrdiff_t     GLsizeiptr;
 #define GL_RGBA                   0x1908
 #define GL_REPLACE                0x1E01
 #define GL_VERSION                0x1F02
+#define GL_EXTENSIONS             0x1F03
 #define GL_TEXTURE_ENV_MODE       0x2200
 #define GL_TEXTURE_ENV            0x2300
 #define GL_NEAREST                0x2600
@@ -108,6 +122,20 @@ typedef ptrdiff_t     GLsizeiptr;
 #define GL_RGBA32UI               0x8D70
 #define GL_RGBA_INTEGER           0x8D99
 #define GL_FRAMEBUFFER_SRGB       0x8DB9
+#define GL_NUM_EXTENSIONS         0x821D
+#define GL_FRAGMENT_PROGRAM_ARB   0x8804
+#define GL_PROGRAM_ERROR_POSITION_ARB 0x864B
+#define GL_PROGRAM_FORMAT_ASCII_ARB 0x8875
+#define GL_MAP_WRITE_BIT          0x0002
+#define GL_MAP_PERSISTENT_BIT     0x0040
+#define GL_MAP_COHERENT_BIT       0x0080
+#define GL_SYNC_FLUSH_COMMANDS_BIT 0x0001
+#define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117
+#define GL_ALREADY_SIGNALED       0x911A
+#define GL_CONDITION_SATISFIED    0x911C
+
+/* How long a frame waits for the one before it to have been read */
+#define GL_FENCE_TIMEOUT_NS       2000000000u
 
 /* X(result, name, arguments): the functions of every tier, then those of a
  * program, then the mix tier's */
@@ -124,6 +152,7 @@ typedef ptrdiff_t     GLsizeiptr;
    X(void, Disable, (GLenum)) \
    X(void, Enable, (GLenum)) \
    X(void, ColorMask, (GLboolean, GLboolean, GLboolean, GLboolean)) \
+   X(void, GetIntegerv, (GLenum, GLint *)) \
    X(void, DrawArrays, (GLenum, GLint, GLsizei))
 
 #define GL_FUNCS_FIXED(X) \
@@ -170,17 +199,37 @@ typedef ptrdiff_t     GLsizeiptr;
    X(void, DeleteVertexArrays, (GLsizei, const GLuint *)) \
    X(void, BindVertexArray, (GLuint))
 
+/* The assembly program of the arb tier */
+#define GL_FUNCS_ARB(X) \
+   X(void, GenProgramsARB, (GLsizei, GLuint *)) \
+   X(void, DeleteProgramsARB, (GLsizei, const GLuint *)) \
+   X(void, BindProgramARB, (GLenum, GLuint)) \
+   X(void, ProgramStringARB, (GLenum, GLenum, GLsizei, const void *))
+
+/* The mapped frame of OpenGL 4.4 */
+#define GL_FUNCS_MAP(X) \
+   X(void, BufferStorage, (GLenum, GLsizeiptr, const void *, GLbitfield)) \
+   X(void *, MapBufferRange, (GLenum, GLintptr, GLsizeiptr, GLbitfield)) \
+   X(GLboolean, UnmapBuffer, (GLenum)) \
+   X(GLsync, FenceSync, (GLenum, GLbitfield)) \
+   X(GLenum, ClientWaitSync, (GLsync, GLbitfield, GLuint64)) \
+   X(void, DeleteSync, (GLsync)) \
+   X(const GLubyte *, GetStringi, (GLenum, GLuint))
+
 #define GL_DECLARE(result, name, arguments) static result (RHI_GLAPI *gl##name) arguments;
 GL_FUNCS_BASE(GL_DECLARE)
 GL_FUNCS_FIXED(GL_DECLARE)
 GL_FUNCS_PROGRAM(GL_DECLARE)
 GL_FUNCS_MIX(GL_DECLARE)
+GL_FUNCS_ARB(GL_DECLARE)
+GL_FUNCS_MAP(GL_DECLARE)
 static void (RHI_GLAPI *glBindFramebuffer)(GLenum, GLuint);
 
 enum
 {
    GL_TIER_NONE = 0,
    GL_TIER_FIXED,
+   GL_TIER_ARB,
    GL_TIER_GLSL,
    GL_TIER_MIX
 };
@@ -197,6 +246,10 @@ static GLuint gl_blit_program;
 static GLuint gl_mix_program;
 static GLuint gl_vao;
 static GLuint gl_vbo;            /* the glsl tier's triangle */
+static GLuint gl_arb_program;    /* the arb tier's */
+static bool gl_can_map;          /* the context has a buffer that stays mapped */
+static GLuint gl_frame_buffer;   /* the lent frame, where it is one */
+static GLsync gl_frame_fence;    /* the GPU has read it */
 static GLint gl_blit_crop;
 static GLint gl_mix_crop;
 
@@ -223,9 +276,34 @@ static const char gl_glsl_fragment[] =
    "   gl_FragColor = vec4(texture2D(picture, (texel + 0.5) / vec2(704.0, 576.0)).bgr, 1.0);\n"
    "}\n";
 
+/* The arb tier's: the bytes of a pixel as they are in memory, in order */
+static const char gl_arb_fragment[] =
+   "!!ARBfp1.0\n"
+   "TEMP pixel;\n"
+   "TEX pixel, fragment.texcoord[0], texture[0], 2D;\n"
+   "MOV result.color, pixel.zyxw;\n"
+   "END\n";
+
+/* name is one of the words of list */
+static bool gl_has_word(const char *list, const char *name)
+{
+   const size_t length = strlen(name);
+
+   while (list && *list)
+   {
+      const char *end = strchr(list, ' ');
+      const size_t word = end ? (size_t)(end - list) : strlen(list);
+
+      if (word == length && !strncmp(list, name, length))
+         return true;
+      list = end ? end + 1 : NULL;
+   }
+   return false;
+}
+
 static bool gl_load(void)
 {
-   bool base = true, fixed = true, program = true, mix = true;
+   bool base = true, fixed = true, program = true, mix = true, arb = true, map = true;
 
 #define GL_LOAD(result, name, arguments) \
    gl##name = (result (RHI_GLAPI *) arguments)gl_hw.get_proc_address("gl" #name); \
@@ -243,6 +321,12 @@ static bool gl_load(void)
 #undef GL_LOAD_MISSING
 #define GL_LOAD_MISSING mix
    GL_FUNCS_MIX(GL_LOAD)
+#undef GL_LOAD_MISSING
+#define GL_LOAD_MISSING arb
+   GL_FUNCS_ARB(GL_LOAD)
+#undef GL_LOAD_MISSING
+#define GL_LOAD_MISSING map
+   GL_FUNCS_MAP(GL_LOAD)
 #undef GL_LOAD_MISSING
 #undef GL_LOAD
 
@@ -279,12 +363,36 @@ static bool gl_load(void)
          gl_tier = GL_TIER_MIX;
       else if (program && major >= 2)
          gl_tier = GL_TIER_GLSL;
+      else if (fixed && arb && !gl_es && gl_has_word((const char*)glGetString(GL_EXTENSIONS), "GL_ARB_fragment_program"))
+         gl_tier = GL_TIER_ARB;
       else if (fixed && !gl_es)
          gl_tier = GL_TIER_FIXED;
 
+      gl_can_map = false;
+      if (gl_tier == GL_TIER_MIX && !gl_es && map)
+      {
+         gl_can_map = (major > 4 || (major == 4 && minor >= 4));
+         if (!gl_can_map)
+         {
+            GLint count = 0, i;
+
+            glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+            for (i = 0; i < count && !gl_can_map; i++)
+            {
+               const char *name = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+
+               gl_can_map = name && !strcmp(name, "GL_ARB_buffer_storage");
+            }
+         }
+      }
+
       if (gl_log)
          gl_log(RETRO_LOG_INFO, "[RHI] OpenGL%s %u.%u: %s.\n", gl_es ? " ES" : "", major, minor,
-               (gl_tier == GL_TIER_MIX) ? "frames are mixed" : (gl_tier == GL_TIER_NONE) ? "cannot be drawn with" : "shows the software renderer's frames");
+               (gl_tier == GL_TIER_MIX) ? (gl_can_map ? "frames are mixed, from a mapped buffer" : "frames are mixed")
+               : (gl_tier == GL_TIER_NONE) ? "cannot be drawn with"
+               : (gl_tier == GL_TIER_GLSL) ? "shows the software renderer's frames with a program"
+               : (gl_tier == GL_TIER_ARB) ? "shows the software renderer's frames with an assembly program"
+               : "shows the software renderer's frames");
    }
 
    return gl_tier != GL_TIER_NONE;
@@ -352,8 +460,8 @@ static GLuint gl_texture(GLenum target)
    glBindTexture(target, texture);
    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
    glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-   glTexParameteri(target, GL_TEXTURE_WRAP_S, (gl_tier == GL_TIER_FIXED) ? GL_CLAMP : GL_CLAMP_TO_EDGE);
-   glTexParameteri(target, GL_TEXTURE_WRAP_T, (gl_tier == GL_TIER_FIXED) ? GL_CLAMP : GL_CLAMP_TO_EDGE);
+   glTexParameteri(target, GL_TEXTURE_WRAP_S, (gl_tier <= GL_TIER_ARB) ? GL_CLAMP : GL_CLAMP_TO_EDGE);
+   glTexParameteri(target, GL_TEXTURE_WRAP_T, (gl_tier <= GL_TIER_ARB) ? GL_CLAMP : GL_CLAMP_TO_EDGE);
    if (gl_tier == GL_TIER_MIX)
       glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, 0);
    return texture;
@@ -377,8 +485,21 @@ static void gl_destroy(void)
          glDeleteVertexArrays(1, &gl_vao);
       if (gl_vbo)
          glDeleteBuffers(1, &gl_vbo);
+      if (gl_arb_program)
+         glDeleteProgramsARB(1, &gl_arb_program);
+      if (gl_frame_fence)
+         glDeleteSync(gl_frame_fence);
+      if (gl_frame_buffer)
+      {
+         glBindBuffer(GL_PIXEL_UNPACK_BUFFER, gl_frame_buffer);
+         glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+         glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+         glDeleteBuffers(1, &gl_frame_buffer);
+      }
    }
    gl_picture = gl_layers = gl_lines = gl_blit_program = gl_mix_program = gl_vao = gl_vbo = 0;
+   gl_arb_program = gl_frame_buffer = 0;
+   gl_frame_fence = NULL;
    gl_tier = GL_TIER_NONE;
 
    free(gl_frame_memory);
@@ -405,21 +526,39 @@ static bool gl_reset(retro_environment_t env, retro_log_printf_t log)
    {
       const size_t layer_size = (size_t)RHI_FRAME_W * RHI_FRAME_H * sizeof(uint64_t);
       const size_t lines_size = (size_t)RHI_FRAME_H * RHI_LINE_WORDS * sizeof(uint32_t);
+      uint8_t *memory = NULL;
       unsigned i;
 
       gl_blit_program = gl_program("", gl_es ? rhi_glsles300_quad_vert : rhi_glsl330_quad_vert,
             "", gl_es ? rhi_glsles300_blit_frag : rhi_glsl330_blit_frag);
       gl_mix_program = gl_program("", gl_es ? rhi_glsles300_quad_vert : rhi_glsl330_quad_vert,
             "", gl_es ? rhi_glsles300_mix_frag : rhi_glsl330_mix_frag);
-      gl_frame_memory = malloc(layer_size * RHI_LAYERS + lines_size);
 
-      if (gl_blit_program && gl_mix_program && gl_frame_memory)
+      if (gl_can_map)
+      {
+         const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+
+         glGenBuffers(1, &gl_frame_buffer);
+         glBindBuffer(GL_PIXEL_UNPACK_BUFFER, gl_frame_buffer);
+         glBufferStorage(GL_PIXEL_UNPACK_BUFFER, (GLsizeiptr)(layer_size * RHI_LAYERS + lines_size), NULL, flags);
+         memory = (uint8_t*)glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, (GLsizeiptr)(layer_size * RHI_LAYERS + lines_size), flags);
+         glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+         if (!memory)
+         {
+            glDeleteBuffers(1, &gl_frame_buffer);
+            gl_frame_buffer = 0;
+         }
+      }
+      if (!memory)
+         memory = (uint8_t*)(gl_frame_memory = malloc(layer_size * RHI_LAYERS + lines_size));
+
+      if (gl_blit_program && gl_mix_program && memory)
       {
          /* A row of a frame before the first has no line */
-         memset(gl_frame_memory, 0, layer_size * RHI_LAYERS + lines_size);
+         memset(memory, 0, layer_size * RHI_LAYERS + lines_size);
          for (i = 0; i < RHI_LAYERS; i++)
-            gl_frame.layer[i] = (uint64_t*)((uint8_t*)gl_frame_memory + layer_size * i);
-         gl_frame.lines = (uint32_t*)((uint8_t*)gl_frame_memory + layer_size * RHI_LAYERS);
+            gl_frame.layer[i] = (uint64_t*)(memory + layer_size * i);
+         gl_frame.lines = (uint32_t*)(memory + layer_size * RHI_LAYERS);
 
          glGenVertexArrays(1, &gl_vao);
 
@@ -445,8 +584,17 @@ static bool gl_reset(retro_environment_t env, retro_log_printf_t log)
          if (gl_mix_program)
             glDeleteProgram(gl_mix_program);
          gl_blit_program = gl_mix_program = 0;
+         if (gl_frame_buffer)
+         {
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, gl_frame_buffer);
+            glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            glDeleteBuffers(1, &gl_frame_buffer);
+            gl_frame_buffer = 0;
+         }
          free(gl_frame_memory);
          gl_frame_memory = NULL;
+         memset(&gl_frame, 0, sizeof(gl_frame));
          gl_tier = GL_TIER_GLSL;
       }
    }
@@ -478,6 +626,23 @@ static bool gl_reset(retro_environment_t env, retro_log_printf_t log)
       }
    }
 
+   if (gl_tier == GL_TIER_ARB)
+   {
+      GLint error = -1;
+
+      glGenProgramsARB(1, &gl_arb_program);
+      glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, gl_arb_program);
+      glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, (GLsizei)(sizeof(gl_arb_fragment) - 1), gl_arb_fragment);
+      glGetIntegerv(GL_PROGRAM_ERROR_POSITION_ARB, &error);
+      glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, 0);
+      if (error != -1)
+      {
+         glDeleteProgramsARB(1, &gl_arb_program);
+         gl_arb_program = 0;
+         gl_tier        = GL_TIER_FIXED;
+      }
+   }
+
    glBindTexture(GL_TEXTURE_2D, 0);
    return true;
 }
@@ -489,8 +654,25 @@ static unsigned gl_caps(void)
 
 static const rhi_frame_t *gl_frame_begin(void)
 {
-   return (gl_tier == GL_TIER_MIX) ? &gl_frame : NULL;
+   if (gl_tier != GL_TIER_MIX)
+      return NULL;
+   if (gl_frame_fence)
+   {
+      /* The GPU copies from the buffer the render thread is about to write */
+      const GLenum result = glClientWaitSync(gl_frame_fence, GL_SYNC_FLUSH_COMMANDS_BIT, GL_FENCE_TIMEOUT_NS);
+
+      if (result != GL_ALREADY_SIGNALED && result != GL_CONDITION_SATISFIED)
+         return NULL;
+      glDeleteSync(gl_frame_fence);
+      gl_frame_fence = NULL;
+   }
+   return &gl_frame;
 }
+
+/* With the frame's buffer bound, a texture is sent what is that far into it */
+#define GL_FRAME_DATA(data) (gl_frame_buffer \
+      ? (const void*)(size_t)((const uint8_t*)(data) - (const uint8_t*)gl_frame.layer[0]) \
+      : (const void*)(data))
 
 /* Sends what the rows to show read of the lent frame */
 static void gl_upload_frame(unsigned y, unsigned h)
@@ -512,10 +694,12 @@ static void gl_upload_frame(unsigned y, unsigned h)
          last = line[RHI_LINE_ROW];
    }
 
+   if (gl_frame_buffer)
+      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, gl_frame_buffer);
    glActiveTexture(GL_TEXTURE0 + 1);
    glBindTexture(GL_TEXTURE_2D, gl_lines);
    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (GLint)y, RHI_LINE_WORDS / 4, (GLsizei)h, GL_RGBA_INTEGER, GL_UNSIGNED_INT,
-         gl_frame.lines + (y * RHI_LINE_WORDS));
+         GL_FRAME_DATA(gl_frame.lines + (y * RHI_LINE_WORDS)));
 
    glActiveTexture(GL_TEXTURE0);
    glBindTexture(GL_TEXTURE_2D_ARRAY, gl_layers);
@@ -526,9 +710,16 @@ static void gl_upload_frame(unsigned y, unsigned h)
       {
          if ((layers >> layer) & 1)
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, (GLint)first, (GLint)layer, (GLsizei)width, (GLsizei)(last + 1 - first), 1,
-                  GL_RG_INTEGER, GL_UNSIGNED_INT, gl_frame.layer[layer] + ((size_t)first * RHI_FRAME_W));
+                  GL_RG_INTEGER, GL_UNSIGNED_INT, GL_FRAME_DATA(gl_frame.layer[layer] + ((size_t)first * RHI_FRAME_W)));
       }
       glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+   }
+   if (gl_frame_buffer)
+   {
+      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+      if (gl_frame_fence)
+         glDeleteSync(gl_frame_fence);
+      gl_frame_fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
    }
 }
 
@@ -563,11 +754,12 @@ static void gl_present(const rhi_present_t *present)
 
    if (present->pixels)
    {
-      if (gl_tier != GL_TIER_FIXED)
+      if (gl_tier > GL_TIER_ARB)
          glActiveTexture(GL_TEXTURE0);
       glBindTexture(GL_TEXTURE_2D, gl_picture);
       /* Whole rows: the tiers below the mix have no row length to skip with. A
-       * program takes the bytes as they are and puts them in order. */
+       * program, an assembly one too, takes the bytes as they are and puts
+       * them in order. */
       glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (GLint)y, RHI_FRAME_W, (GLsizei)h, (gl_tier == GL_TIER_FIXED) ? GL_BGRA : GL_RGBA,
             GL_UNSIGNED_BYTE, present->pixels + ((size_t)y * RHI_FRAME_W));
    }
@@ -616,15 +808,29 @@ static void gl_present(const rhi_present_t *present)
       glLoadIdentity();
       glMatrixMode(GL_MODELVIEW);
       glLoadIdentity();
-      glEnable(GL_TEXTURE_2D);
-      glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+      if (gl_tier == GL_TIER_ARB)
+      {
+         glEnable(GL_FRAGMENT_PROGRAM_ARB);
+         glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, gl_arb_program);
+      }
+      else
+      {
+         glEnable(GL_TEXTURE_2D);
+         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+      }
       glBegin(GL_QUADS);
       glTexCoord2f(u0, v1); glVertex2f(-1.0f, -1.0f);
       glTexCoord2f(u1, v1); glVertex2f(1.0f, -1.0f);
       glTexCoord2f(u1, v0); glVertex2f(1.0f, 1.0f);
       glTexCoord2f(u0, v0); glVertex2f(-1.0f, 1.0f);
       glEnd();
-      glDisable(GL_TEXTURE_2D);
+      if (gl_tier == GL_TIER_ARB)
+      {
+         glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, 0);
+         glDisable(GL_FRAGMENT_PROGRAM_ARB);
+      }
+      else
+         glDisable(GL_TEXTURE_2D);
    }
 
    glBindTexture(GL_TEXTURE_2D, 0);

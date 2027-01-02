@@ -4,8 +4,9 @@
 #
 #    sh tools/rhi/test.sh [api]...
 #
-# The apis are those of tools/rhi/host.h: gl (OpenGL 3.3, which mixes), gl2 and
-# gl1 (the tiers that show the software renderer's frames), vulkan. Without
+# The apis are those of tools/rhi/host.h: gl (OpenGL 3.3, which mixes), gl4
+# (OpenGL 4.5, which mixes from a mapped buffer), gl2, glarb and gl1 (the
+# tiers that show the software renderer's frames), vulkan. Without
 # any, all that are installed are run. They draw with Mesa's software
 # rasterizers: the packages are libosmesa6-dev for OpenGL, and
 # libvulkan-dev and mesa-vulkan-drivers for Vulkan.
@@ -34,7 +35,7 @@ FLAGS=$(config CFLAGS)
 
 HOSTS="tools/rhi/host_gl.c"
 LIBS="-lOSMesa"
-ALL="gl gl2 gl1"
+ALL="gl gl4 gl2 glarb gl1"
 if [ -f tools/rhi/host_vulkan.c ] && echo "$FLAGS" | grep -q RHI_VULKAN; then
    HOSTS="$HOSTS tools/rhi/host_vulkan.c"
    LIBS="$LIBS -lvulkan"

@@ -62,6 +62,9 @@ ever edited in this core.
 - **Integers only in the mix.** No filtering, no normalized texture, no blend
   state, no sRGB target. A context without integers in its shaders does not
   mix: it shows the software renderer's frames (the tiers of `rhi_gl.c`).
+- **OpenGL 4.4 lends a mapped buffer** (`gl_can_map`), and a fence says when
+  the render thread may write it again (`gl_frame_begin`). Below that the
+  lent frame is memory of the core's, sent to the textures at present.
 - **Vulkan 1.0 is the floor.** `rhi_vulkan.c` uses nothing optional. Its lent
   frame is mapped GPU memory: the render thread's one copy of a line's dots
   is the one the GPU reads. `RHI_TEST_VALIDATION=1 sh tools/rhi/test.sh
