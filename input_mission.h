@@ -24,7 +24,9 @@ static INLINE void mission_put_axis(uint8_t *data, unsigned axis, int value)
 	data[ MISSION_AXES + axis * 2 + 1 ] = (uint8_t)( pos >> 8 );
 }
 
-/* Positive is right, down and throttle up; the device reads throttle up as 0. */
+/* Values as libretro gives them: positive is right and down. The device's
+ * X and Y run the same way; its throttle is 0x00 down and 0xff up, so a
+ * throttle stick pushed up (negative) goes in flipped. */
 static INLINE void mission_put_stick(uint8_t *data, unsigned stick, int x, int y, int throttle)
 {
 	mission_put_axis( data, stick * 3,     x );

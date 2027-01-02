@@ -64,6 +64,10 @@ jobs:
         env:
           MINGW: 1
         run: sh tools/calendar_rtc_test.sh
+      - name: Mission Stick on Linux and under Wine
+        env:
+          MINGW: 1
+        run: sh tools/mission_stick_test.sh
 
   sh2-multiplier:
     runs-on: ubuntu-24.04

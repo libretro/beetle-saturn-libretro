@@ -1,5 +1,6 @@
-/* The Mission Stick from input.c's block to the bytes the SMPC reads off it.
- *   gcc -std=gnu99 -I. -Ilibretro-common/include -Imednafen -o mission_stick_test tools/mission_stick_test.c && ./mission_stick_test */
+/* The Mission Stick and Dual Mission Sticks, from input.c's block to the
+ * bytes the SMPC reads off them.
+ *   sh tools/mission_stick_test.sh */
 #include "../mednafen/ss/smpc_iodevice.c"
 #include "../input_mission.h"
 
@@ -23,40 +24,62 @@ static void report(IODevice *dev, uint8_t *nib, unsigned count)
 		nib[ i ] = dev->vt->UpdateBus( dev, 0, ( i & 1 ) ? 0x20 : 0x00, 0x60 ) & 0xf;
 }
 
-static void check(const char *what, int x, int y, int throttle, unsigned dpad, unsigned ax, unsigned ay, unsigned at)
+/* Values are libretro's: Y positive is down, so a stick pushed up is negative. */
+static void check(const char *what, bool dual, unsigned stick, int x, int y, int throttle,
+		unsigned dpad, unsigned ax, unsigned ay, unsigned at)
 {
-	IODevice *dev = IODevice_Mission_Create( false );
+	IODevice *dev        = IODevice_Mission_Create( dual );
+	const unsigned count = dual ? 22 : 14;
+	const unsigned first = stick ? 14 : 6;  /* two empty nibbles part the sticks */
+	const unsigned other = stick ? 6 : 14;
 	uint8_t data[ 32 ];
-	uint8_t n[ 14 ];
+	uint8_t n[ 22 ];
 	unsigned got[ 4 ];
+	unsigned i;
+	int bad;
 
 	memset( data, 0, sizeof( data ) );
-	mission_put_stick( data, 0, x, y, throttle );
+	mission_put_stick( data, 0, 0, 0, 0 );
+	mission_put_stick( data, 1, 0, 0, 0 );
+	mission_put_stick( data, stick, x, y, throttle );
 	dev->vt->Power( dev );
 	dev->vt->UpdateInput( dev, data, 0 );
-	report( dev, n, 14 );       /* the D-pad's nibble lags the stick by a report */
-	report( dev, n, 14 );
+	report( dev, n, count );    /* the D-pad's nibble lags the stick by a report */
+	report( dev, n, count );
 	got[ 0 ] = n[ 2 ] ^ 0xf;
-	got[ 1 ] = ( n[ 6 ] << 4 ) | n[ 7 ];
-	got[ 2 ] = ( n[ 8 ] << 4 ) | n[ 9 ];
-	got[ 3 ] = ( n[ 10 ] << 4 ) | n[ 11 ];
-	if ( n[ 1 ] != 0x5 || got[ 0 ] != dpad || got[ 1 ] != ax || got[ 2 ] != ay || got[ 3 ] != at )
+	got[ 1 ] = ( n[ first ] << 4 ) | n[ first + 1 ];
+	got[ 2 ] = ( n[ first + 2 ] << 4 ) | n[ first + 3 ];
+	got[ 3 ] = ( n[ first + 4 ] << 4 ) | n[ first + 5 ];
+	bad = n[ 1 ] != ( dual ? 0x9 : 0x5 ) || got[ 0 ] != dpad || got[ 1 ] != ax || got[ 2 ] != ay || got[ 3 ] != at;
+	/* the stick left alone stays at rest */
+	for ( i = 0; dual && i < 6; i += 2 )
+		bad |= n[ other + i ] != 0x8 || n[ other + i + 1 ] != 0x0;
+	if ( bad )
 	{
 		printf( "FAIL %s: id %x dpad %x axes %02x %02x %02x\n", what, n[ 1 ], got[ 0 ], got[ 1 ], got[ 2 ], got[ 3 ] );
 		failed = 1;
 	}
 	else
 		printf( "ok   %s\n", what );
+	free( dev );
 }
 
 int main(void)
 {
-	check( "at rest",       0,      0,      0,      0x0, 0x80, 0x80, 0x80 );
-	check( "left",          -32767, 0,      0,      0x4, 0x00, 0x80, 0x80 );
-	check( "right",         32767,  0,      0,      0x8, 0xff, 0x80, 0x80 );
-	check( "up",            0,      -32767, 0,      0x1, 0x80, 0x00, 0x80 );
-	check( "down",          0,      32767,  0,      0x2, 0x80, 0xff, 0x80 );
-	check( "throttle up",   0,      0,      32767,  0x0, 0x80, 0x80, 0x00 );
-	check( "throttle down", 0,      0,      -32767, 0x0, 0x80, 0x80, 0xff );
+	check( "at rest",            false, 0, 0,      0,      0,      0x0, 0x80, 0x80, 0x80 );
+	check( "left",               false, 0, -32767, 0,      0,      0x4, 0x00, 0x80, 0x80 );
+	check( "right",              false, 0, 32767,  0,      0,      0x8, 0xff, 0x80, 0x80 );
+	check( "up",                 false, 0, 0,      -32767, 0,      0x1, 0x80, 0x00, 0x80 );
+	check( "down",               false, 0, 0,      32767,  0,      0x2, 0x80, 0xff, 0x80 );
+	check( "throttle up",        false, 0, 0,      0,      -32767, 0x0, 0x80, 0x80, 0xff );
+	check( "throttle down",      false, 0, 0,      0,      32767,  0x0, 0x80, 0x80, 0x00 );
+	check( "out of range",       false, 0, -40000, 40000,  -32768, 0x6, 0x00, 0xff, 0xff );
+	check( "dual at rest",       true,  0, 0,      0,      0,      0x0, 0x80, 0x80, 0x80 );
+	check( "dual first left",    true,  0, -32767, 0,      0,      0x4, 0x00, 0x80, 0x80 );
+	check( "dual first down",    true,  0, 0,      32767,  0,      0x2, 0x80, 0xff, 0x80 );
+	/* only the first stick drives the D-pad */
+	check( "dual second right",  true,  1, 32767,  0,      0,      0x0, 0xff, 0x80, 0x80 );
+	check( "dual second up",     true,  1, 0,      -32767, 0,      0x0, 0x80, 0x00, 0x80 );
+	check( "dual second throttle", true, 1, 0,     0,      -32767, 0x0, 0x80, 0x80, 0xff );
 	return failed;
 }

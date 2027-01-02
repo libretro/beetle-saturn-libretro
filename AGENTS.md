@@ -90,5 +90,8 @@ ever edited in this core.
   event list, the run loops, a DMA unit's handler, the sound event or the
   SCSP's per-sample loop, or the SH-2 data cache or its read handlers
   runs it.
-- `tools/mission_stick_test.c` (its command is at its top) - the Mission
-  Stick from input.c to the bytes the SMPC reads.
+- `sh tools/mission_stick_test.sh` - the Mission Stick and Dual Mission
+  Sticks, from input_mission.h's block to the nibbles the SMPC clocks out:
+  each axis end, the D-pad copy, the throttle's direction and the second
+  stick. Any change to input_mission.h, to the Mission Stick in input.c or
+  to IODevice_Mission runs it.
