@@ -13,6 +13,8 @@
  *    RHI_TEST_EVERY=N         also print the hash of every Nth frame
  *    RHI_TEST_PRESS=B:N       hold joypad button B of port 0 for 10 frames
  *                             every N frames, to get past the title screens
+ *    RHI_TEST_SHOTS=DIR       write the frames RHI_TEST_EVERY prints to
+ *                             DIR/<frame>.ppm
  */
 #include <dlfcn.h>
 #include <stdio.h>
@@ -28,7 +30,8 @@ static struct retro_hw_render_callback hw;
 static bool hardware, hw_set;
 static uint64_t last_hash;
 static unsigned last_size, shown, duped;
-static int frame_now, press_button = -1, press_every;
+static int frame_now, press_button = -1, press_every, shot_every;
+static const char *shot_directory;
 
 static bool environment(unsigned cmd, void *data)
 {
@@ -133,6 +136,31 @@ static void video(const void *data, unsigned width, unsigned height, size_t pitc
    last_hash = hash;
    last_size = (width << 16) | height;
    shown++;
+
+   if (shot_directory && shot_every && (frame_now + 1) % shot_every == 0)
+   {
+      char path[1024];
+      FILE *f;
+
+      snprintf(path, sizeof(path), "%s/%06d.ppm", shot_directory, frame_now + 1);
+      f = fopen(path, "wb");
+      if (f)
+      {
+         fprintf(f, "P6\n%u %u\n255\n", width, height);
+         for (y = 0; y < height; y++)
+         {
+            const uint32_t *row = (const uint32_t*)((const uint8_t*)data + y * pitch);
+
+            for (x = 0; x < width; x++)
+            {
+               fputc((int)((row[x] >> 16) & 0xFF), f);
+               fputc((int)((row[x] >> 8) & 0xFF), f);
+               fputc((int)(row[x] & 0xFF), f);
+            }
+         }
+         fclose(f);
+      }
+   }
 }
 
 static void audio_sample(int16_t left, int16_t right)
@@ -188,6 +216,8 @@ int main(int argc, char **argv)
    frames           = atoi(argv[3]);
    hardware         = strcmp(argv[4], "software") != 0;
    every            = getenv("RHI_TEST_EVERY") ? atoi(getenv("RHI_TEST_EVERY")) : 0;
+   shot_directory   = getenv("RHI_TEST_SHOTS");
+   shot_every       = every;
    if (getenv("RHI_TEST_PRESS") && strchr(getenv("RHI_TEST_PRESS"), ':'))
    {
       press_button = atoi(getenv("RHI_TEST_PRESS"));

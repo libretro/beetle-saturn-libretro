@@ -16,8 +16,9 @@
 #  - tools/rhi/mix_test.c: VDP2 in STATES random states (default 2000), every
 #    pixel of the backend's picture against the software mix.
 #  - tools/rhi/core_test.c: the core itself on the stand-in BIOS of
-#    tools/vdp2_slot_bios.py for FRAMES frames (default 60), at 1x and at 2x,
-#    its last picture against the software renderer's.
+#    tools/vdp2_slot_bios.py for FRAMES frames (default 60), at 1x, at 2x and
+#    with the Active Area display, its last picture against the software
+#    renderer's.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
@@ -53,19 +54,26 @@ fail=0
 picture() { # picture <api> <option>: the hash and size of the last frame
    LD_PRELOAD="$WORK/faketime.so" "$WORK/core_test" ./mednafen_saturn_libretro.so "$WORK/sys" "$FRAMES" "$1" "$2" 2>"$WORK/core.log" | cut -d' ' -f1-2
 }
-for scale in 1x 2x; do
-   picture software "beetle_saturn_internal_resolution=$scale" > "$WORK/software.$scale"
-   [ -s "$WORK/software.$scale" ] || { echo "FAIL: the software renderer showed nothing at $scale"; cat "$WORK/core.log"; exit 1; }
+option() { # option <lane>: the core option of a lane
+   case "$1" in
+      active) echo "beetle_saturn_display_area=active" ;;
+      *)      echo "beetle_saturn_internal_resolution=$1" ;;
+   esac
+}
+LANES="1x 2x active"
+for lane in $LANES; do
+   picture software "$(option $lane)" > "$WORK/software.$lane"
+   [ -s "$WORK/software.$lane" ] || { echo "FAIL: the software renderer showed nothing ($lane)"; cat "$WORK/core.log"; exit 1; }
 done
 
 for api in "$@"; do
    "$WORK/mix_test" "$api" "$STATES" || fail=1
-   for scale in 1x 2x; do
-      picture "$api" "beetle_saturn_internal_resolution=$scale" > "$WORK/$api.$scale"
-      if cmp -s "$WORK/$api.$scale" "$WORK/software.$scale"; then
-         echo "ok   $api at $scale: the core's picture is the software renderer's ($(cat "$WORK/$api.$scale"))"
+   for lane in $LANES; do
+      picture "$api" "$(option $lane)" > "$WORK/$api.$lane"
+      if cmp -s "$WORK/$api.$lane" "$WORK/software.$lane"; then
+         echo "ok   $api, $lane: the core's picture is the software renderer's ($(cat "$WORK/$api.$lane"))"
       else
-         echo "FAIL $api at $scale: $(cat "$WORK/$api.$scale"), software $(cat "$WORK/software.$scale")"
+         echo "FAIL $api, $lane: $(cat "$WORK/$api.$lane"), software $(cat "$WORK/software.$lane")"
          cat "$WORK/core.log"
          fail=1
       fi

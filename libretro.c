@@ -170,6 +170,9 @@ extern void VDP2_SetUpscale(bool enabled);
  * the renderer has started in it. */
 static const rhi_backend_t *rhi;
 static bool rhi_ready;
+/* How many frames the renderer mixed, and how many of the software
+ * renderer's it showed: said once, when the content is unloaded. */
+static unsigned rhi_frames_mixed, rhi_frames_shown;
 
 static void rhi_context_reset(void)
 {
@@ -1358,6 +1361,11 @@ void retro_unload_game(void)
          (unsigned long long)SH2JIT_NativeCount, (unsigned long long)SH2JIT_ChainCount, (unsigned long long)SH2JIT_FallbackCount,
          100.0 * SH2JIT_NativeCount / (double)(SH2JIT_NativeCount + SH2JIT_FallbackCount + 1),
          SH2JIT_NativeCount / (double)(SH2JIT_ChainCount + 1));
+   if (rhi)
+      log_cb(RETRO_LOG_INFO, "[RHI] The \"%s\" renderer mixed %u frames and showed %u of the software renderer's.\n",
+            rhi->name, rhi_frames_mixed, rhi_frames_shown);
+   rhi_frames_mixed = rhi_frames_shown = 0;
+
    link_sci_detach();
    link_cable_attached = false;
    SS_SCI_SetEnabled(false);
@@ -1697,6 +1705,10 @@ void retro_run(void)
       {
          rhi_present_t present;
 
+         if (spec.RhiMixed)
+            rhi_frames_mixed++;
+         else
+            rhi_frames_shown++;
          present.pixels = spec.RhiMixed ? NULL : surf->pixels;
          present.origin = RHI_PACK(overscan_mask, linevisfirst << (PrevInterlaced || spec.LineDouble));
          present.size   = RHI_PACK(game_width, game_height);

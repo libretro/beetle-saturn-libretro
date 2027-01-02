@@ -8,7 +8,8 @@
  * The two pictures have to be the same in every pixel. The frames a backend
  * does not mix (interlaced, with the horizontal blend or the improved mesh,
  * and all of them below the mix tier) are shown through it and held to the
- * same.
+ * same. Some states have the 2x option, the Active Area display or the
+ * horizontal overscan cut.
  *
  * This includes the implementation to set VDP2's state directly. Link the
  * other core objects, excluding vdp2_render.o, and a host (host.h).
@@ -159,6 +160,7 @@ int main(int argc, char **argv)
       DoHBlend          = (seed % 13) == 12;
       VDP1_MeshImproved = (seed % 17) == 16;
       VDP2REND_SetUpscale((seed % 3) == 0);
+      VDP2REND_SetActiveArea((seed % 7) == 6);
 
       /* In software. A frame's first line starts from what the frame before
        * left, so each picture is the second frame of its state. */
