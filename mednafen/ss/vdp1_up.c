@@ -236,8 +236,41 @@ static INLINE int32_t TexSteps(const VileTex* t, const int32_t dot)
   }										\
  }
 
+/* Floor of a / b, for b > 0. */
+static INLINE int64_t FloorDiv(const int64_t a, const int64_t b)
+{
+ return (a >= 0) ? (a / b) : -((-a + b - 1) / b);
+}
+
+/* Moves g on by count steps. */
+static void SkipGouraud(GourauderTheTerrible* g, const int32_t count)
+{
+ uint32_t delta = g->intinc * (uint32_t)count;
+ unsigned cc;
+
+ for(cc = 0; cc < 3; cc++)
+ {
+  const int64_t error = (int64_t)g->error[cc] - (int64_t)count * g->error_inc[cc];
+
+  if(error < 0)
+  {
+   const int64_t steps = FloorDiv(-error + g->error_adj[cc] - 1, g->error_adj[cc]);
+
+   delta += (uint32_t)g->ginc[cc] * (uint32_t)steps;
+   g->error[cc] = (int32_t)(error + steps * g->error_adj[cc]);
+  }
+  else
+   g->error[cc] = (int32_t)error;
+ }
+ g->g += delta;
+}
+
 /* VDP1_SetupDrawLine() and VDP1_DrawLine_impl() without the cycle count, the
- * suspension, and the hardware's register widths. */
+ * suspension, and the hardware's register widths.
+ *
+ * Only the part of the line that can reach the clip area is walked. The dots
+ * before it are skipped in one step, and so a line costs no more than the dots
+ * it has near the screen and the texels it has before them. */
 static MDFN_FORCE_INLINE void DrawLineT(line_vertex p0, line_vertex p1, const uint16_t mode, const int aa, const int textured, const int op)
 {
  const bool gouraud = op < 8 && (op & 0x4);
@@ -255,7 +288,7 @@ static MDFN_FORCE_INLINE void DrawLineT(line_vertex p0, line_vertex p1, const ui
  int32_t major_x, major_y, minor_x, minor_y, aa_x, aa_y;
  int32_t error, error_inc, error_adj, error_cmp;
  int32_t tex_step = 0, tex_first = 0, tex_last = 0x7FFFFFFF;
- int32_t n, i;
+ int32_t n, i, first, last;
 
  if((p0.x < Clip.x0 && p1.x < Clip.x0) || (p0.x > Clip.x1 && p1.x > Clip.x1) ||
     (p0.y < Clip.y0 && p1.y < Clip.y0) || (p0.y > Clip.y1 && p1.y > Clip.y1))
@@ -277,8 +310,100 @@ static MDFN_FORCE_INLINE void DrawLineT(line_vertex p0, line_vertex p1, const ui
  x_inc = (dx >= 0) ? 1 : -1;
  y_inc = (dy >= 0) ? 1 : -1;
  n = ((abs_dx > abs_dy) ? abs_dx : abs_dy) + 1;
+ first = 0;
+ last = n - 1;
 
- Budget -= n;
+ if(abs_dy > abs_dx)
+ {
+  major_x = 0;
+  major_y = y_inc;
+  minor_x = x_inc;
+  minor_y = 0;
+  aa_x = (y_inc < 0) ? ((x_inc < 0) ? -1 : 0) : ((x_inc < 0) ? 0 : 1);
+  aa_y = -aa_x;
+  error_inc = 2 * abs_dx;
+  error_adj = 2 * abs_dy;
+  error = -abs_dy - 1;
+  error_cmp = (dy < 0 && !aa) ? -1 : 0;
+ }
+ else
+ {
+  major_x = x_inc;
+  major_y = 0;
+  minor_x = 0;
+  minor_y = y_inc;
+  aa_x = (x_inc < 0) ? ((y_inc < 0) ? 0 : 1) : ((y_inc < 0) ? -1 : 0);
+  aa_y = aa_x;
+  error_inc = 2 * abs_dy;
+  error_adj = 2 * abs_dx;
+  error = -abs_dx - 1;
+  error_cmp = (dx < 0 && !aa) ? -1 : 0;
+ }
+
+ if(aa)
+ {
+  error++;
+  error_cmp++;
+ }
+
+ error -= error_inc;
+
+ /* The first and the last dot that can be in the clip area, or next to it
+  * for the dot that an anti-aliased line adds at a step. */
+ if(n > 1)
+ {
+  const bool y_major = (abs_dy > abs_dx);
+  const int32_t major = y_major ? p0.y : p0.x;
+  const int32_t minor = y_major ? p0.x : p0.y;
+  const int32_t major_lo = (y_major ? Clip.y0 : Clip.x0) - 2;
+  const int32_t major_hi = (y_major ? Clip.y1 : Clip.x1) + 2;
+  const int32_t minor_lo = (y_major ? Clip.x0 : Clip.y0) - 2;
+  const int32_t minor_hi = (y_major ? Clip.x1 : Clip.y1) + 2;
+  const bool major_up = ((y_major ? dy : dx) >= 0);
+  const bool minor_up = ((y_major ? dx : dy) >= 0);
+  /* How many steps it takes to come in, and how many to go out again. */
+  const int32_t major_in = major_up ? (major_lo - major) : (major - major_hi);
+  const int32_t major_out = major_up ? (major_hi - major) : (major - major_lo);
+  const int32_t minor_in = minor_up ? (minor_lo - minor) : (minor - minor_hi);
+  const int32_t minor_out = minor_up ? (minor_hi - minor) : (minor - minor_lo);
+
+  if(major_in > first)
+   first = major_in;
+  if(major_out < last)
+   last = major_out;
+
+  /* After j dots the line has taken FloorDiv(error + j * error_inc - error_cmp,
+   * error_adj) + 1 steps sideways. */
+  if(minor_out < 0)
+   return;
+
+  if(error_inc)
+  {
+   const int64_t base = (int64_t)error_cmp - error;
+
+   if(minor_in > 0)
+   {
+    const int64_t j = FloorDiv((int64_t)(minor_in - 1) * error_adj + base, error_inc) - 1;
+
+    if(j > first)
+     first = (int32_t)j;
+   }
+
+   {
+    const int64_t j = FloorDiv((int64_t)minor_out * error_adj + base, error_inc) + 1;
+
+    if(j < last)
+     last = (int32_t)j;
+   }
+  }
+  else if(minor_in > 0)
+   return;
+
+  if(first > last)
+   return;
+ }
+
+ Budget -= last - first + 1;
 
  if(gouraud)
   Gourauder_Setup(&g, n, p0.g, p1.g);
@@ -331,44 +456,46 @@ static MDFN_FORCE_INLINE void DrawLineT(line_vertex p0, line_vertex p1, const ui
   }
  }
 
- if(abs_dy > abs_dx)
- {
-  major_x = 0;
-  major_y = y_inc;
-  minor_x = x_inc;
-  minor_y = 0;
-  aa_x = (y_inc < 0) ? ((x_inc < 0) ? -1 : 0) : ((x_inc < 0) ? 0 : 1);
-  aa_y = -aa_x;
-  error_inc = 2 * abs_dx;
-  error_adj = 2 * abs_dy;
-  error = -abs_dy - 1;
-  error_cmp = (dy < 0 && !aa) ? -1 : 0;
- }
- else
- {
-  major_x = x_inc;
-  major_y = 0;
-  minor_x = 0;
-  minor_y = y_inc;
-  aa_x = (x_inc < 0) ? ((y_inc < 0) ? 0 : 1) : ((y_inc < 0) ? -1 : 0);
-  aa_y = aa_x;
-  error_inc = 2 * abs_dy;
-  error_adj = 2 * abs_dx;
-  error = -abs_dx - 1;
-  error_cmp = (dx < 0 && !aa) ? -1 : 0;
- }
-
- if(aa)
- {
-  error++;
-  error_cmp++;
- }
-
- error -= error_inc;
  x = p0.x - major_x;
  y = p0.y - major_y;
 
- for(i = 0; i < n; i++)
+ if(first > 0)
+ {
+  /* The state that the loop below has after the dots before first. */
+  const int64_t raw = (int64_t)error + (int64_t)first * error_inc;
+  const int64_t steps = FloorDiv(raw - error_cmp, error_adj) + 1;
+
+  error = (int32_t)(raw - steps * error_adj);
+  x += first * major_x + (int32_t)steps * minor_x;
+  y += first * major_y + (int32_t)steps * minor_y;
+
+  if(gouraud)
+   SkipGouraud(&g, first);
+
+  if(textured)
+  {
+   /* Their texels are still read, because their end codes count. */
+   const int32_t count = TexSteps(&t, first - 1);
+
+   Budget -= count;
+
+   for(i = 1; i <= count; i++)
+   {
+    tex_step++;
+    if(tex_step <= tex_first || tex_step > tex_last)
+     continue;
+
+    texel = TexFn(t.t + i * t.tinc);
+
+    if(!(mode & 0x80) && VDP1_LineData.ec_count <= 0)
+     return;
+   }
+   t.t += count * t.tinc;
+   t.error += first * t.error_inc - count * t.error_adj;
+  }
+ }
+
+ for(i = first; i <= last; i++)
  {
   if(textured)
   {

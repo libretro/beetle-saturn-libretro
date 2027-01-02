@@ -274,6 +274,28 @@ static void test_double_density(void)
    VDP1_FBCR = 0;
 }
 
+/* A polygon with a corner far to the left of the screen is drawn at 2x like
+ * any other. Only its dots near the screen count for the limit on a frame. */
+static void test_far_corner(void)
+{
+   static const uint16_t polygon[0x10] = { 0x0004, 0, RGB_OPAQUE, RED, 0, 0,
+                                           (uint16_t)-3000, 50, 200, 40, 220, 180, 30, 200 };
+   unsigned x, y, inside = 0, outside = 0;
+
+   start(polygon);
+   finish();
+   check(!VDP1_UpStale[FBDrawWhich], "far corner: the polygon is not drawn at 2x");
+
+   /* Dots well inside the part on the screen, and dots above and below it */
+   for (y = 80; y < 170; y++)
+   for (x = 60; x < 190; x++)
+      inside += up_dot(x * 2, y * 2) != RED || up_dot(x * 2 + 1, y * 2 + 1) != RED;
+   for (x = 0; x < 640; x++)
+      outside += (up_dot(x, 2 * 20) != 0) + (up_dot(x, 2 * 215) != 0);
+   check(!inside, "far corner: the polygon has holes at 2x");
+   check(!outside, "far corner: the polygon has dots outside its corners at 2x");
+}
+
 int main(void)
 {
    VDP1_Init();
@@ -285,6 +307,7 @@ int main(void)
    test_shrunk_texture();
    test_flat_quad();
    test_double_density();
+   test_far_corner();
 
    if (failures)
       return 1;
