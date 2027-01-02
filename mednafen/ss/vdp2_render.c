@@ -86,6 +86,7 @@ bool DoHBlend; // LibRetro: non-static for accessibility
 static int LineVisFirst, LineVisLast;
 static uint32_t NextOutLine;
 static bool ActiveArea;
+#define ACTIVE_MAX_LINES 288
 static unsigned ActiveFirstLine, ActiveEndLine;
 static bool Clock28M;
 static unsigned VisibleLines;
@@ -6160,7 +6161,8 @@ void VDP2REND_StartFrame(struct EmulateSpecStruct* espec_arg, const bool clock28
 }
 
 /* Libretro takes one width for the whole frame. If TVMD changed mid-field,
-   keep the widest active line and clear the unwritten tail of shorter rows. */
+   keep the widest active line and clear the unwritten tail of shorter rows,
+   as far as the row goes: a frontend-lent window can be narrower. */
 static void SetActiveFrameWidth(void)
 {
  const int step = espec->InterlaceOn && ProducerDeinterlaceMode == VDP2_DEINT_NORMAL ? 2 : 1;
@@ -6186,8 +6188,13 @@ static void SetActiveFrameWidth(void)
    const int32_t row_width = espec->LineWidths[y];
    if(row_width < width)
    {
-    uint32_t *row = MDFN_Surface_Line(espec->surface, y, SpillRow);
-    MDFN_FastArraySet(row + row_width, MAKECOLOR(0, 0, 0, 0), width - row_width);
+    const int32_t row_end = width < espec->surface->w ? width : espec->surface->w;
+
+    if(row_width < row_end)
+    {
+     uint32_t *row = MDFN_Surface_Line(espec->surface, y, SpillRow);
+     MDFN_FastArraySet(row + row_width, MAKECOLOR(0, 0, 0, 0), row_end - row_width);
+    }
     espec->LineWidths[y] = width;
    }
   }
@@ -6280,9 +6287,10 @@ void VDP2REND_DrawLine(const int vdp2_line, const uint32_t crt_line, const bool 
  const unsigned bwthresh = VisibleLines - 48;
 
  /* A change to 240 lines can follow the 224-line mode's top border.
-    The surface has room for those trailing active rows too. */
+    LineWidths and the core's surface have room for those trailing active
+    rows too, the PAL raster's; a frontend-lent window spills them. */
  if(MDFN_LIKELY(crt_line < VisibleLines) ||
-    (active && ActiveArea && crt_line < ((unsigned)espec->surface->h >> (espec->InterlaceOn || espec->LineDouble))))
+    (active && ActiveArea && crt_line < ACTIVE_MAX_LINES))
  {
   const bool progressive = (ProducerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE && espec->InterlaceOn);
   const unsigned queued_lines = progressive ? 2U : 1U;

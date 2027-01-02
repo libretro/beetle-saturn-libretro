@@ -233,7 +233,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "beetle_saturn_display_area",
       "Display Area",
       NULL,
-      "Fixed Scanlines uses manual framing: set the first and last scanlines and the Horizontal Overscan Mask. Active Area frames the picture automatically: it follows the game's active width and height, ignores all manual crop settings, and presents at 4:3. For the same display size as the resolution changes, select Core Provided aspect ratio and turn off Integer Scaling in RetroArch.",
+      "Fixed Scanlines uses manual framing: set the first and last scanlines and the Horizontal Overscan Mask. Active Area frames the picture automatically: it follows the game's active width and height, ignores all manual crop settings, and presents at 4:3.",
       NULL,
       "video",
       {

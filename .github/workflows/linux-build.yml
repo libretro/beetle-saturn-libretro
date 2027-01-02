@@ -9,7 +9,8 @@ name: Linux build and thread tests
 # against interpreter, a save and reload, and the pinned timing.
 # vdp2-slots runs the VDP2 cycle pattern slot test on its stand-in BIOS:
 # a bitmap read in later slots of a bank's cycle pattern against the same
-# bitmap read in the first.
+# bitmap read in the first. It then runs the active area test on the core
+# that built: geometry and picture as the stand-in BIOS changes mode.
 
 on:
   push:
@@ -84,6 +85,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: VDP2 bitmap reads by cycle pattern slot
         run: sh tools/vdp2_slot_test.sh
+      - name: VDP2 active area, lent and at 2x
+        run: python3 tools/vdp2_active_test.py mednafen_saturn_libretro.so
 
   cart-rom:
     runs-on: ubuntu-24.04

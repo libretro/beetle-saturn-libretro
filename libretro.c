@@ -105,6 +105,10 @@ static unsigned game_width = 0;
 static unsigned game_height = 0;
 static unsigned game_first_line;
 static bool game_active_area;
+/* The last frame came out at the size and place of the one before it. */
+static bool game_steady;
+/* The geometry the frontend has. */
+static struct retro_game_geometry game_geometry;
 
 static bool active_area;
 static unsigned h_mask = 0;
@@ -1281,6 +1285,8 @@ bool retro_load_game(const struct retro_game_info *info)
    game_height = 0;
    game_first_line = 0;
    game_active_area = false;
+   game_steady = false;
+   memset(&game_geometry, 0, sizeof(game_geometry));
 
    struct retro_core_option_display option_display;
    option_display.visible = false;
@@ -1381,7 +1387,13 @@ static bool current_frame_is_sim = false;
  * Declined, and the frame renders into surf, when the frontend has no
  * buffer to lend or offers another format or an unusable pitch; for a
  * run-ahead simulation frame nobody will see; and with a horizontal
- * overscan mask, which would start the window inside a row. */
+ * overscan mask, which would start the window inside a row.
+ *
+ * With Active Area the window follows the game: it is the last frame's
+ * active lines, lent once two frames in a row came out alike. A game
+ * that changes its picture on every frame is therefore never lent to
+ * and never duped; one that changes it now and then dupes that frame,
+ * as a change of width does with Fixed Scanlines. */
 static MDFN_Surface lent_surf;
 static bool         last_frame_interlaced;
 /* The previous frame had two rows for each scanline (2x). */
@@ -1406,19 +1418,17 @@ static MDFN_Surface *acquire_lent_surface(unsigned linevisfirst)
 {
    struct retro_framebuffer fb;
 
-   /* Active scanout can change size on any frame. Render into the core's
-    * surface so even a game alternating modes every frame can present
-    * immediately, by passing a view into that surface. */
-   if (active_area || game_active_area)
-      return NULL;
-
    /* A frame that misses its loan's geometry is duped. */
    if (!surf || !environ_cb || !libretro_can_dupe || current_frame_is_sim)
       return NULL;
    if (last_frame_interlaced && (!last_frame_settled || !interlace_lendable()))
       return NULL;
-   if (h_mask || !game_width || !game_height)
+   if (active_area != game_active_area || !game_width || !game_height)
       return NULL;
+   if (active_area ? !game_steady : h_mask != 0)
+      return NULL;
+   if (active_area)
+      linevisfirst = game_first_line;
 
    memset(&fb, 0, sizeof(fb));
    fb.width        = game_width;
@@ -1477,6 +1487,7 @@ void retro_run(void)
    unsigned width_row = 0;
    unsigned frame_width;
    unsigned crop_width;
+   bool first_line_kept;
    // width/height/game_width/game_height are file-scope statics now;
    // see comment near their declaration. The previous function-local
    // statics persisted across retro_unload_game / retro_load_game and
@@ -1607,13 +1618,27 @@ void retro_run(void)
    cur_width     = frame_width - crop_width;
    cur_height    = field_height << (PrevInterlaced || spec.LineDouble);
 
+   /* Where an Active Area loan was made for: the last frame's first line. */
+   first_line_kept = !active_area || linevisfirst == game_first_line;
+   game_steady     = first_line_kept && cur_width == game_width
+      && cur_height == game_height && active_area == game_active_area;
+
    if (cur_width != game_width || cur_height != game_height || active_area != game_active_area)
    {
       struct retro_game_geometry geometry;
 
-      get_geometry(&geometry, is_pal, active_area ? cur_width : 352 - h_mask,
-            active_area ? cur_height : field_height);
-      environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
+      /* The base size is the native one, 320 or 352 dots by the lines of
+       * a field, as with Fixed Scanlines: a frontend that scales by whole
+       * numbers of it keeps its scale when the game goes to a 640 or 704
+       * wide or an interlaced picture, or at 2x. */
+      get_geometry(&geometry, is_pal,
+            active_area ? (cur_width > 352 ? cur_width >> 1 : cur_width) : 352 - h_mask,
+            field_height);
+      if (memcmp(&geometry, &game_geometry, sizeof(geometry)))
+      {
+         environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
+         game_geometry = geometry;
+      }
       game_width  = cur_width;
       game_height = cur_height;
    }
@@ -1631,6 +1656,7 @@ void retro_run(void)
        * the loan's is a dupe. */
       pitch = lent_pitch;
       if (     last_frame_settled
+            && first_line_kept
             && cur_width  == (unsigned)frame_surf->w
             && cur_height == (unsigned)frame_surf->h)
          fb = frame_surf->pixels;

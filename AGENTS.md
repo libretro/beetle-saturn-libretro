@@ -87,7 +87,12 @@ ever edited in this core.
 - `python3 tools/vdp2_active_test.py CORE` - geometry and visible
   pixels as VDP2 switches width and moves between 224p, 240p,
   PAL 256p and 480i. Uses a synthetic BIOS and checks fixed-area
-  presentation as well.
+  presentation as well. Each Active Area case runs at native size and
+  at 2x, into the core's surface and into a frontend-lent buffer: the
+  geometry is the native size, a picture that holds still goes out in
+  the lent buffer, and only the frame a mode changes on may be a dupe.
+  Any change to the display area, the frame loan or the geometry in
+  libretro.c, or to the rows vdp2_render.c scans out, runs it.
 - `sh tools/sched_exactness_test.sh GAME [FRAMES]` - the exact
   shortcuts: in ss.c the idle DMA polls and the sound event outside the
   event list, in scsp.inc the silent-slot path, in sh7095.inc the FRC
