@@ -66,7 +66,7 @@ static void start(const uint16_t *command)
    for (i = 0; i < 0x20000; i++)
       VDP1_FB[FBDrawWhich][i] = backdrop;
    VDP1_UpStale[FBDrawWhich] = true;
-   VDP1_Up_SetDraw(FBDrawWhich);
+   VDP1_Up_SetDraw(FBDrawWhich, true);
    StartDrawing();
 }
 
@@ -324,6 +324,26 @@ static void test_wrap(void)
    check(!wrong, "wrap: 2x does not go on at the first row");
 }
 
+/* A stale 2x framebuffer is rebuilt from the native one for the first command
+ * that is drawn at 2x. One that gets no command is left alone. */
+static void test_rebuild(void)
+{
+   static const uint16_t end[0x10] = { 0x8000 };
+   static const uint16_t polygon[0x10] = { 0x0004, 0, RGB_OPAQUE, RED, 0, 0,
+                                           10, 10, 29, 10, 29, 29, 10, 29 };
+
+   backdrop = BLUE;
+   start(end);
+   finish();
+   check(VDP1_UpStale[FBDrawWhich], "rebuild: a framebuffer with no command is rebuilt");
+
+   start(polygon);
+   finish();
+   check(!VDP1_UpStale[FBDrawWhich] && up_dot(0, 0) == BLUE && up_dot(639, 447) == BLUE && up_dot(20, 20) == RED,
+         "rebuild: a framebuffer is not rebuilt for its first command");
+   backdrop = 0;
+}
+
 int main(void)
 {
    VDP1_Init();
@@ -337,6 +357,7 @@ int main(void)
    test_double_density();
    test_far_corner();
    test_wrap();
+   test_rebuild();
 
    if (failures)
       return 1;

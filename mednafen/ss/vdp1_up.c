@@ -57,6 +57,7 @@ bool VDP1_UpStale[2];
 uint16_t VDP1_UpFB[2][VDP1_UP_W * VDP1_UP_H];
 
 static unsigned Which;		/* Index of the framebuffer being drawn */
+static bool CanSync;		/* It can be rebuilt from the native one if it is stale */
 static unsigned ShiftX;		/* Log2 of the horizontal scale: 1, or 0 in 8 bpp */
 static unsigned ShiftY;		/* Log2 of the vertical scale: 1, or 0 in double density */
 static int32_t Budget;
@@ -99,7 +100,9 @@ static struct
  VileTex row;
 } Quad;
 
-/* Rebuilds a 2x framebuffer from the native one. */
+/* Rebuilds a 2x framebuffer from the native one. SetupCommand() does it for
+ * the first command that is drawn at 2x, so a framebuffer that gets none is
+ * not written to. */
 void VDP1_Up_Sync(const unsigned which)
 {
  uint32_t i;
@@ -110,13 +113,12 @@ void VDP1_Up_Sync(const unsigned which)
  VDP1_UpStale[which] = false;
 }
 
-void VDP1_Up_SetDraw(const unsigned which)
+/* sync: the native framebuffer has nothing that a command is still drawing. */
+void VDP1_Up_SetDraw(const unsigned which, const bool sync)
 {
  Which = which;
+ CanSync = sync;
  Quad.active = false;
-
- if(VDP1_UpEnabled && VDP1_UpStale[which])
-  VDP1_Up_Sync(which);
 }
 
 void VDP1_Up_StartDrawing(void)
@@ -125,13 +127,15 @@ void VDP1_Up_StartDrawing(void)
  Quad.active = false;
 }
 
-/* Turning 2x on takes effect when VDP1_Up_SetDraw() rebuilds a framebuffer. */
+/* Turning 2x on takes effect after the next VDP1_Up_SetDraw(), as VDP1 can be
+ * within a command now. */
 void VDP1_SetUpscale(const bool enabled)
 {
  if(enabled && !VDP1_UpEnabled)
  {
   VDP1_UpStale[0] = true;
   VDP1_UpStale[1] = true;
+  CanSync = false;
   Quad.active = false;
  }
  VDP1_UpEnabled = enabled;
@@ -571,7 +575,7 @@ static const up_line_fn LineTab[3][11] =
 /* Returns false if the command is not drawn at 2x. */
 static bool SetupCommand(const uint16_t mode)
 {
- if(!VDP1_UpEnabled || VDP1_UpStale[Which])
+ if(!VDP1_UpEnabled || (VDP1_UpStale[Which] && !CanSync))
   return false;
 
  ShiftX = (VDP1_TVMR & VDP1_TVMR_8BPP) ? 0 : 1;
@@ -580,8 +584,12 @@ static bool SetupCommand(const uint16_t mode)
  if((VDP1_TVMR & VDP1_TVMR_ROTATE) || !(ShiftX | ShiftY))
  {
   VDP1_UpStale[Which] = true;
+  CanSync = false;
   return false;
  }
+
+ if(VDP1_UpStale[Which])
+  VDP1_Up_Sync(Which);
 
  Clip.mesh = (bool)(mode & 0x100);
 
@@ -765,11 +773,12 @@ void VDP1_Up_Quad(const uint16_t* cmd_data, const line_vertex* np, const uint32_
 
  if(!rows)
  {
-  /* The native drawing and save states also use VDP1_LineData. */
-  const line_data saved = VDP1_LineData;
+  /* The native drawing and save states also use VDP1_LineData. Fetching a
+   * texel changes its end code count, and nothing else. */
+  const int32_t ec_count = VDP1_LineData.ec_count;
   const bool opaque = ColorOpaque(mode);
 
-  VDP1_LineData = saved;
+  VDP1_LineData.ec_count = ec_count;
   if(!opaque)
    return;
  }
@@ -827,7 +836,8 @@ void VDP1_Up_Quad(const uint16_t* cmd_data, const line_vertex* np, const uint32_
  * native_left: how many lines the native drawing still has to draw. */
 void VDP1_Up_Advance(const int32_t native_left)
 {
- line_data saved;
+ int32_t ec_count;
+ uint32_t tex_base;
  int32_t target;
 
  if(!Quad.active)
@@ -840,7 +850,8 @@ void VDP1_Up_Advance(const int32_t native_left)
  if(Quad.done >= target)
   return;
 
- saved = VDP1_LineData;
+ ec_count = VDP1_LineData.ec_count;
+ tex_base = VDP1_LineData.tex_base;
 
  for(; Quad.done < target && Budget > 0; Quad.done++)
  {
@@ -882,10 +893,14 @@ void VDP1_Up_Advance(const int32_t native_left)
   StepEdge(&Quad.e1, Quad.gouraud);
  }
 
- VDP1_LineData = saved;
+ VDP1_LineData.ec_count = ec_count;
+ VDP1_LineData.tex_base = tex_base;
 
  if(Budget <= 0)
+ {
   VDP1_UpStale[Which] = true;
+  CanSync = false;
+ }
 
  if(native_left <= 0 || Budget <= 0)
   Quad.active = false;
@@ -897,7 +912,7 @@ void VDP1_Up_Line(const uint16_t* cmd_data)
  const uint16_t mode = cmd_data[0x2];
  const up_line_fn fn = LineTab[0][CommandOp(mode)];
  const unsigned num_lines = (cmd_data[0] & 0x1) ? 4 : 1;
- line_data saved;
+ int32_t ec_count;
  unsigned n, i;
 
  Quad.active = false;
@@ -905,7 +920,7 @@ void VDP1_Up_Line(const uint16_t* cmd_data)
  if(!SetupCommand(mode))
   return;
 
- saved = VDP1_LineData;
+ ec_count = VDP1_LineData.ec_count;
 
  for(n = 0; n < num_lines && ColorOpaque(mode); n++)
  {
@@ -970,7 +985,10 @@ void VDP1_Up_Line(const uint16_t* cmd_data)
  }
 
  if(Budget <= 0)
+ {
   VDP1_UpStale[Which] = true;
+  CanSync = false;
+ }
 
- VDP1_LineData = saved;
+ VDP1_LineData.ec_count = ec_count;
 }

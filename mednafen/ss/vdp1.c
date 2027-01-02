@@ -281,7 +281,7 @@ void VDP1_Reset(bool powering_up)
 
  VDP1_UpStale[0] = true;
  VDP1_UpStale[1] = true;
- VDP1_Up_SetDraw(FBDrawWhich);
+ VDP1_Up_SetDraw(FBDrawWhich, true);
 }
 
 static int32_t CMD_SetUserClip(const uint16_t* cmd_data)
@@ -967,7 +967,7 @@ void VDP1_SetHBVB(const sscpu_timestamp_t event_timestamp, const bool new_hb_sta
     VDP1_AltFBDrawWhichPtr = VDP1_AltFB[FBDrawWhich];
     VDP1_MeshFBDrawWhichPtr = VDP1_MeshFB[FBDrawWhich];
     VDP1_AltMeshFBDrawWhichPtr = VDP1_AltMeshFB[FBDrawWhich];
-    VDP1_Up_SetDraw(FBDrawWhich);
+    VDP1_Up_SetDraw(FBDrawWhich, true);
 
     // Unconditionally clear the new draw side of VDP1_MeshFB. Game-driven erase
     // (VBErase, per-scanline GetLine erase) is gated on the game's VDP1_FBCR/
@@ -1671,11 +1671,9 @@ void VDP1_StateAction(StateMem* sm, const unsigned load, const bool data_only)
 
   VDP1_UpStale[0] = true;
   VDP1_UpStale[1] = true;
-  VDP1_Up_SetDraw(FBDrawWhich);
-  VDP1_Up_StartDrawing();
   /* 2x cannot finish a command that was half drawn when the state was saved. */
-  if(DrawingActive)
-   VDP1_UpStale[FBDrawWhich] = true;
+  VDP1_Up_SetDraw(FBDrawWhich, !DrawingActive);
+  VDP1_Up_StartDrawing();
 
   if(load < 0x00102500)
   {

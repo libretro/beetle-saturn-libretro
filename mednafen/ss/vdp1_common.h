@@ -217,7 +217,7 @@ MDFN_HIDE extern bool VDP1_UpStale[2];
 MDFN_HIDE extern uint16_t VDP1_UpFB[2][VDP1_UP_W * VDP1_UP_H];
 
 void VDP1_Up_Sync(const unsigned which);
-void VDP1_Up_SetDraw(const unsigned which);
+void VDP1_Up_SetDraw(const unsigned which, const bool sync);
 void VDP1_Up_StartDrawing(void);
 void VDP1_Up_Quad(const uint16_t* cmd_data, const line_vertex* np, const uint32_t tex_base, const int32_t* rows, const int32_t row_size);
 void VDP1_Up_Advance(const int32_t native_left);
