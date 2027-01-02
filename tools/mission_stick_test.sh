@@ -1,5 +1,6 @@
 #!/bin/sh
-# Mission Stick regression test (input_mission.h, mednafen/ss/smpc_iodevice.c).
+# Mission Stick regression test (input.c, input_mission.h,
+# mednafen/ss/smpc_iodevice.c).
 #
 #   sh tools/mission_stick_test.sh              under ASan + UBSan
 #   MINGW=1 sh tools/mission_stick_test.sh      also mingw-w64 under Wine
@@ -10,7 +11,7 @@ WORK=${TMPDIR:-/tmp}/mission_stick.$$
 mkdir -p "$WORK"
 trap 'rm -rf "${WORK:?}"' EXIT
 
-SRC="tools/mission_stick_test.c"
+SRC="tools/mission_stick_test.c input.c"
 FLAGS="-std=gnu99 -O1 -g -Wall -I. -Ilibretro-common/include -Imednafen"
 # Sanitizer shadow ranges can collide with the 32-bit mmap randomisation
 # of current kernels, as on GitHub's ubuntu-24.04 runners
