@@ -34,7 +34,7 @@ extern "C" {
 
 struct CartInfo;
 
-/* size: the ROM's in bytes, a power of two up to 2MiB.  False, and
+/* size: the ROM's in bytes, 512KiB or 2MiB.  False, and
    nothing mapped, when the file is shorter than that. */
 bool CART_ROM_Init(struct CartInfo* c, RFILE* str, uint32_t size) MDFN_COLD;
 

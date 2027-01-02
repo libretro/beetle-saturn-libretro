@@ -40,17 +40,26 @@
 void SS_SetPhysMemMap(uint32_t Astart, uint32_t Aend, uint16_t *ptr, uint32_t length, bool is_writeable);
 
 static uint16_t ROM[0x100000];
-static uint32_t ROM_Mask;
 
-static MDFN_HOT void ROM_Read(uint32_t A, uint16_t *DB)
+/* One reader a ROM size, each with its mask a constant, so a read
+   loads nothing but the ROM's word. */
+static MDFN_HOT void ROM_Read_2M(uint32_t A, uint16_t *DB)
 {
    /* TODO: Check mirroring. */
-   *DB = *(uint16_t*)((uint8_t*)ROM + (A & ROM_Mask));
+   *DB = *(uint16_t*)((uint8_t*)ROM + (A & 0x1FFFFE));
+}
+
+static MDFN_HOT void ROM_Read_512K(uint32_t A, uint16_t *DB)
+{
+   *DB = *(uint16_t*)((uint8_t*)ROM + (A & 0x07FFFE));
 }
 
 bool CART_ROM_Init(struct CartInfo *c, RFILE *str, uint32_t size)
 {
    unsigned i;
+
+   if(size != 0x80000 && size != 0x200000)
+      return false;
 
    /* A file shorter than the ROM is not the ROM: the slot is left
     * as it was rather than mapped with part of a file, or with what
@@ -68,8 +77,8 @@ bool CART_ROM_Init(struct CartInfo *c, RFILE *str, uint32_t size)
 #endif
    }
 
-   ROM_Mask = (size - 1) & ~1U;
    SS_SetPhysMemMap(0x02000000, 0x03FFFFFF, ROM, size, false);
-   CartInfo_CS01_SetRW8W16(c, 0x02000000, 0x03FFFFFF, ROM_Read, NULL, NULL);
+   CartInfo_CS01_SetRW8W16(c, 0x02000000, 0x03FFFFFF,
+         (size == 0x80000) ? ROM_Read_512K : ROM_Read_2M, NULL, NULL);
    return true;
 }
