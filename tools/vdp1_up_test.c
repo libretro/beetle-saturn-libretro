@@ -15,6 +15,7 @@ enum
 };
 
 static sscpu_timestamp_t now;
+static uint16_t clip_y = 255; /* The system clip area's last line */
 static unsigned failures;
 static uint16_t backdrop;
 
@@ -57,6 +58,7 @@ static void start(const uint16_t *command)
    unsigned i;
 
    memcpy(&VDP1_VRAM[0x00], sysclip, sizeof(sysclip));
+   VDP1_VRAM[0x0B] = clip_y;
    memcpy(&VDP1_VRAM[0x10], localc, sizeof(localc));
    memcpy(&VDP1_VRAM[0x20], command, 0x10 * sizeof(uint16_t));
    memcpy(&VDP1_VRAM[0x30], end, sizeof(end));
@@ -296,6 +298,32 @@ static void test_far_corner(void)
    check(!outside, "far corner: the polygon has dots outside its corners at 2x");
 }
 
+/* The system clip area can be higher than the framebuffer. A dot below the
+ * last row is drawn from the first row on, at 2x as in the native drawing. */
+static void test_wrap(void)
+{
+   static const uint16_t polygon[0x10] = { 0x0004, 0, RGB_OPAQUE, RED, 0, 0,
+                                           10, 250, 29, 250, 29, 269, 10, 269 };
+   unsigned x, y, native = 0, wrong = 0;
+
+   clip_y = 511;
+   start(polygon);
+   finish();
+   clip_y = 255;
+
+   for (y = 0; y < 256; y++)
+   for (x = 0; x < 64; x++)
+   {
+      const uint16_t dot = native_dot(x, y);
+
+      native += dot != 0;
+      wrong += up_dot(x * 2, y * 2) != dot || up_dot(x * 2 + 1, y * 2) != dot ||
+               up_dot(x * 2, y * 2 + 1) != dot || up_dot(x * 2 + 1, y * 2 + 1) != dot;
+   }
+   check(native == 20 * 20 && native_dot(10, 0) == RED, "wrap: the native drawing does not go on at the first row");
+   check(!wrong, "wrap: 2x does not go on at the first row");
+}
+
 int main(void)
 {
    VDP1_Init();
@@ -308,6 +336,7 @@ int main(void)
    test_flat_quad();
    test_double_density();
    test_far_corner();
+   test_wrap();
 
    if (failures)
       return 1;

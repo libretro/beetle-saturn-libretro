@@ -211,6 +211,10 @@ static INLINE int32_t TexSteps(const VileTex* t, const int32_t dot)
  return (error < 0) ? 0 : (error / t->error_adj + 1);
 }
 
+/* The clip area can be larger than a framebuffer. A dot past the right or
+ * the bottom edge goes to the other side, as in the native framebuffer. */
+#define UP_ROW(y) (((y) & (VDP1_UP_H - 1)) * VDP1_UP_W)
+
 /* Draws a dot if it is inside the clip area. A line that leaves the area does
  * not enter it again, so the macro then returns from DrawLineT. */
 #define UP_PLOT(px, py)								\
@@ -229,9 +233,9 @@ static INLINE int32_t TexSteps(const VileTex* t, const int32_t dot)
    if(!transparent && !(masked && DotMasked(qx, qy)))				\
    {										\
     if(op >= OP_8BPP)								\
-     PlotDot8(&fb[qy * VDP1_UP_W + (qx &~ 1)], qx, pix, op);			\
+     PlotDot8(&fb[UP_ROW(qy) + (qx & (VDP1_UP_W - 2))], qx, pix, op);		\
     else									\
-     PlotDot(&fb[qy * VDP1_UP_W + qx], pix, op, &g);				\
+     PlotDot(&fb[UP_ROW(qy) + (qx & (VDP1_UP_W - 1))], pix, op, &g);		\
    }										\
   }										\
  }
@@ -594,11 +598,6 @@ static bool SetupCommand(const uint16_t mode)
  Clip.y0 = 0;
  Clip.x1 = ((VDP1_SysClipX & 0x3FF) << ShiftX) + ShiftX;
  Clip.y1 = ((VDP1_SysClipY & 0x3FF) << ShiftY) + ShiftY;
-
- if(Clip.x1 > VDP1_UP_W - 1)
-  Clip.x1 = VDP1_UP_W - 1;
- if(Clip.y1 > VDP1_UP_H - 1)
-  Clip.y1 = VDP1_UP_H - 1;
 
  Clip.ux0 = (VDP1_UserClipX0 & 0x3FF) << ShiftX;
  Clip.uy0 = (VDP1_UserClipY0 & 0x3FF) << ShiftY;
