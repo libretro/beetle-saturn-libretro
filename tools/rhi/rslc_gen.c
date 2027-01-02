@@ -75,7 +75,7 @@ int main(int argc, char **argv)
    else if (!strcmp(format, "dxbc"))
    {
       opts.dst     = RSLC_DST_DXBC;
-      opts.version = 50;
+      opts.version = 40;   /* what feature level 10.0 runs */
       opts.dx_link_by_location = true;
    }
    else if (!strcmp(format, "dxil"))

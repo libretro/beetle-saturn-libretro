@@ -140,7 +140,7 @@ int main(int argc, char **argv)
       fprintf(stderr, "mix_test: no %s here\n", api);
       return 2;
    }
-   backend = rhi_select(!strcmp(api, "vulkan") ? "vulkan" : "opengl", host_environment, host_log);
+   backend = rhi_select(host_renderer(api), host_environment, host_log);
    if (!backend || !backend->setup(host_environment, NULL, NULL) || !backend->reset(host_environment, host_log))
    {
       fprintf(stderr, "mix_test: the %s renderer does not start\n", api);

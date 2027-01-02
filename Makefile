@@ -67,6 +67,15 @@ ifneq (,$(filter unix win,$(platform)))
    RHI_OPENGL ?= 1
    RHI_VULKAN ?= 1
 endif
+# (Direct3D's interface identifiers are dxguid's; nothing of d3d11.dll or
+# d3d12.dll is linked)
+ifeq ($(platform), win)
+   RHI_D3D11 ?= 1
+   RHI_D3D12 ?= 1
+   ifeq ($(RHI_D3D12), 1)
+      LIBS += -ldxguid
+   endif
+endif
 
 GIT_VERSION := " $(shell git rev-parse --short HEAD || echo unknown)"
 ifneq ($(GIT_VERSION)," unknown")

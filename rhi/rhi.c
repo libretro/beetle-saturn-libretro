@@ -28,6 +28,12 @@ static const rhi_backend_t *const rhi_backends[] =
 #ifdef RHI_VULKAN
    &rhi_backend_vulkan,
 #endif
+#ifdef RHI_D3D12
+   &rhi_backend_d3d12,
+#endif
+#ifdef RHI_D3D11
+   &rhi_backend_d3d11,
+#endif
 #ifdef RHI_OPENGL
    &rhi_backend_gl,
 #endif

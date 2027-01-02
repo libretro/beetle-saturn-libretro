@@ -1,6 +1,7 @@
 #!/bin/sh
 # Writes the shader headers of rhi/shaders from the GLSL there: SPIR-V for
-# Vulkan, and GLSL 3.30 and GLSL ES 3.00 text for OpenGL. rslc of RetroArch's
+# Vulkan, GLSL 3.30 and GLSL ES 3.00 text for OpenGL, shader model 4.0
+# bytecode for Direct3D 11 and DXIL for Direct3D 12. rslc of RetroArch's
 # libretro-common makes all of them, so the core has no shader compiler in it
 # and none is needed to build it.
 #
@@ -28,7 +29,10 @@ SOURCES="$OUT/quad.vert $OUT/mix.frag $OUT/blit.frag"
    sed 1d "$TMP/glsles300.h"
 } > "$TMP/glsl.h"
 
-for header in spirv glsl; do
+"$TMP/rslc_gen" dxbc "$TMP/dxbc.h" $SOURCES
+"$TMP/rslc_gen" dxil "$TMP/dxil.h" $SOURCES
+
+for header in spirv glsl dxbc dxil; do
    if [ "${1:-}" = check ]; then
       cmp "$TMP/$header.h" "$OUT/$header.h"
    else

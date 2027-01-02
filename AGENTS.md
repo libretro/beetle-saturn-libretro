@@ -66,13 +66,21 @@ ever edited in this core.
   frame is mapped GPU memory: the render thread's one copy of a line's dots
   is the one the GPU reads. `RHI_TEST_VALIDATION=1 sh tools/rhi/test.sh
   vulkan` runs it under the validation layer, which must stay silent.
+- **Direct3D 11 and 12 are Windows builds' own** (`rhi_d3d11.c`,
+  `rhi_d3d12.c`), with rslc's shader model 4.0 bytecode and DXIL of the same
+  GLSL: no HLSL. Direct3D 11 runs at feature level 10.0, takes either
+  version of the frontend's interface, and copies the lent frame's rows into
+  its textures (a dynamic texture cannot be an array). Direct3D 12 needs
+  version 2 of the interface and lends a mapped upload buffer, as Vulkan
+  does. `sh tools/rhi/test_d3d.sh` runs both under wine.
 - **What the mix has no form of is mixed in software**, a frame at a time
   (`VDP2REND_StartFrame`), and shown through the backend. Nothing is
   approximated.
 - **One backend table, each backend self-contained.** A backend keeps its
-  state in statics and takes nothing from another. No file of `rhi/` includes
-  a system's graphics header or links its library: the functions are the
-  frontend's.
+  state in statics and takes nothing from another. None links a graphics
+  library: the functions are the frontend's. Only the Direct3D ones include
+  a system's graphics headers (the Windows SDK's, which every Windows
+  toolchain has).
 - **No shader compiler in the core.** Shaders are written once, as Vulkan
   GLSL in `rhi/shaders/`, and `tools/rhi/regen.sh` makes the headers the core
   is built with (`RSLC_DIR=<RetroArch>/libretro-common sh tools/rhi/regen.sh`,
@@ -112,6 +120,12 @@ ever edited in this core.
   mix, every pixel, and the core's own picture on a stand-in BIOS with each
   renderer against the software renderer's, at 1x and 2x. Any change to
   `rhi/`, to `MixIt` or to what `DrawLine` hands it runs it.
+- `sh tools/rhi/test_d3d.sh` - the same two tests of the Direct3D renderers,
+  built with mingw-w64 and run under wine on DXVK and vkd3d-proton (its
+  header says what it needs). The host there fails a renderer that breaks
+  the frontend's interface; `RHI_TEST_VALIDATION=1` adds the Vulkan
+  validation layer under Direct3D 12. Any change to `rhi_d3d11.c`,
+  `rhi_d3d12.c` or the shaders runs it.
 - `sh tools/vdp2_slot_test.sh` - NBG0's bitmap reads by VRAM cycle
   pattern slot, needing no BIOS or content: tools/vdp2_slot_bios.s shows
   a bitmap across VRAM-A and VRAM-B with each bank's reads in different

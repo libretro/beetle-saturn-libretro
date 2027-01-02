@@ -1,7 +1,7 @@
 /* A frontend for the tests of rhi/: runs the core for some frames with a
  * renderer and prints a hash of the last picture it showed.
  *
- *    core_test <core> <system directory> <frames> <software|gl|gl2|gl1|vulkan> [key=value]...
+ *    core_test <core> <system directory> <frames> <software|api of host.h> [key=value]...
  *
  * With an api of host.h the "Renderer" option is that api's and the core is
  * given its context; the picture is read back from the target. The other
@@ -16,7 +16,14 @@
  *    RHI_TEST_SHOTS=DIR       write the frames RHI_TEST_EVERY prints to
  *                             DIR/<frame>.ppm
  */
+#ifdef _WIN32
+#include <windows.h>
+#define dlopen(path, flags) ((void*)LoadLibraryA(path))
+#define dlsym(library, name) ((void*)GetProcAddress((HMODULE)(library), name))
+#define dlerror()            "the core does not load"
+#else
 #include <dlfcn.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -209,7 +216,7 @@ int main(int argc, char **argv)
 
    if (argc < 5)
    {
-      fprintf(stderr, "usage: core_test <core> <system directory> <frames> <software|gl|gl2|gl1|vulkan> [key=value]...\n");
+      fprintf(stderr, "usage: core_test <core> <system directory> <frames> <software|api of host.h> [key=value]...\n");
       return 2;
    }
    system_directory = argv[2];
@@ -225,7 +232,7 @@ int main(int argc, char **argv)
    }
 
    variables[variable_count].key     = "beetle_saturn_renderer";
-   variables[variable_count++].value = !hardware ? "software" : !strcmp(argv[4], "vulkan") ? "vulkan" : "opengl";
+   variables[variable_count++].value = !hardware ? "software" : host_renderer(argv[4]);
    for (i = 5; i < argc && variable_count < 32; i++)
    {
       char *equals = strchr(argv[i], '=');

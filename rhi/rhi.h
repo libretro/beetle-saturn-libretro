@@ -149,6 +149,12 @@ extern const rhi_backend_t rhi_backend_gl;
 #ifdef RHI_VULKAN
 extern const rhi_backend_t rhi_backend_vulkan;
 #endif
+#ifdef RHI_D3D11
+extern const rhi_backend_t rhi_backend_d3d11;
+#endif
+#ifdef RHI_D3D12
+extern const rhi_backend_t rhi_backend_d3d12;
+#endif
 
 /* The renderer a core option's value names: a backend, or NULL for the
  * software renderer. "auto" is the backend of the frontend's video driver,

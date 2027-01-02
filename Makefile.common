@@ -22,6 +22,14 @@ ifeq ($(RHI_VULKAN), 1)
    INCFLAGS += -I$(CORE_DIR)/rhi/include
    SOURCES_C += $(CORE_DIR)/rhi/rhi_vulkan.c
 endif
+ifeq ($(RHI_D3D11), 1)
+   FLAGS += -DRHI_D3D11
+   SOURCES_C += $(CORE_DIR)/rhi/rhi_d3d11.c
+endif
+ifeq ($(RHI_D3D12), 1)
+   FLAGS += -DRHI_D3D12
+   SOURCES_C += $(CORE_DIR)/rhi/rhi_d3d12.c
+endif
 SOURCES_C += $(CORE_DIR)/rhi/rhi.c
 
 ifeq ($(NEED_DEINTERLACER), 1)
