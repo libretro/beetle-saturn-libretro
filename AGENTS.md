@@ -62,6 +62,10 @@ ever edited in this core.
 - **Integers only in the mix.** No filtering, no normalized texture, no blend
   state, no sRGB target. A context without integers in its shaders does not
   mix: it shows the software renderer's frames (the tiers of `rhi_gl.c`).
+- **Vulkan 1.0 is the floor.** `rhi_vulkan.c` uses nothing optional. Its lent
+  frame is mapped GPU memory: the render thread's one copy of a line's dots
+  is the one the GPU reads. `RHI_TEST_VALIDATION=1 sh tools/rhi/test.sh
+  vulkan` runs it under the validation layer, which must stay silent.
 - **What the mix has no form of is mixed in software**, a frame at a time
   (`VDP2REND_StartFrame`), and shown through the backend. Nothing is
   approximated.

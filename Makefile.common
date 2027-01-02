@@ -19,6 +19,7 @@ ifeq ($(RHI_OPENGL), 1)
 endif
 ifeq ($(RHI_VULKAN), 1)
    FLAGS += -DRHI_VULKAN
+   INCFLAGS += -I$(CORE_DIR)/rhi/include
    SOURCES_C += $(CORE_DIR)/rhi/rhi_vulkan.c
 endif
 SOURCES_C += $(CORE_DIR)/rhi/rhi.c

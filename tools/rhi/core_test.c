@@ -7,6 +7,12 @@
  * given its context; the picture is read back from the target. The other
  * arguments are core options. tools/rhi/test.sh holds the hashes of the
  * renderers to the software renderer's.
+ *
+ * For a run on a game, with its BIOS in the system directory:
+ *    RHI_TEST_CONTENT=<cue>   the content to load
+ *    RHI_TEST_EVERY=N         also print the hash of every Nth frame
+ *    RHI_TEST_PRESS=B:N       hold joypad button B of port 0 for 10 frames
+ *                             every N frames, to get past the title screens
  */
 #include <dlfcn.h>
 #include <stdio.h>
@@ -22,6 +28,7 @@ static struct retro_hw_render_callback hw;
 static bool hardware, hw_set;
 static uint64_t last_hash;
 static unsigned last_size, shown, duped;
+static int frame_now, press_button = -1, press_every;
 
 static bool environment(unsigned cmd, void *data)
 {
@@ -146,10 +153,13 @@ static void input_poll(void)
 
 static int16_t input_state(unsigned port, unsigned device, unsigned index, unsigned id)
 {
-   (void)port;
-   (void)device;
    (void)index;
-   (void)id;
+   if (port == 0 && device == RETRO_DEVICE_JOYPAD && press_every > 0 && (frame_now % press_every) >= press_every - 10)
+   {
+      if (id == RETRO_DEVICE_ID_JOYPAD_MASK)
+         return (int16_t)(1 << press_button);
+      return id == (unsigned)press_button;
+   }
    return 0;
 }
 
@@ -167,7 +177,7 @@ int main(int argc, char **argv)
    typedef bool (*load_t)(const struct retro_game_info*);
    struct retro_game_info game;
    void *core;
-   int frames, i;
+   int frames, every, i;
 
    if (argc < 5)
    {
@@ -177,6 +187,12 @@ int main(int argc, char **argv)
    system_directory = argv[2];
    frames           = atoi(argv[3]);
    hardware         = strcmp(argv[4], "software") != 0;
+   every            = getenv("RHI_TEST_EVERY") ? atoi(getenv("RHI_TEST_EVERY")) : 0;
+   if (getenv("RHI_TEST_PRESS") && strchr(getenv("RHI_TEST_PRESS"), ':'))
+   {
+      press_button = atoi(getenv("RHI_TEST_PRESS"));
+      press_every  = atoi(strchr(getenv("RHI_TEST_PRESS"), ':') + 1);
+   }
 
    variables[variable_count].key     = "beetle_saturn_renderer";
    variables[variable_count++].value = !hardware ? "software" : !strcmp(argv[4], "vulkan") ? "vulkan" : "opengl";
@@ -225,7 +241,7 @@ int main(int argc, char **argv)
       retro_init();
 
       memset(&game, 0, sizeof(game));
-      game.path = "/nonexistent";
+      game.path = getenv("RHI_TEST_CONTENT") ? getenv("RHI_TEST_CONTENT") : "/nonexistent";
       if (!retro_load_game(&game))
       {
          fprintf(stderr, "core_test: the content does not load\n");
@@ -240,7 +256,12 @@ int main(int argc, char **argv)
          hw.context_reset();
 
       for (i = 0; i < frames; i++)
+      {
+         frame_now = i;
          retro_run();
+         if (every && (i + 1) % every == 0)
+            printf("frame %d %016llx %ux%u\n", i + 1, (unsigned long long)last_hash, last_size >> 16, last_size & 0xFFFF);
+      }
 
       if (hw_set)
          hw.context_destroy();

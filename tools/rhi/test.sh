@@ -9,6 +9,8 @@
 # any, all that are installed are run. They draw with Mesa's software
 # rasterizers: the packages are libosmesa6-dev for OpenGL, and
 # libvulkan-dev and mesa-vulkan-drivers for Vulkan.
+# RHI_TEST_VALIDATION=1 runs Vulkan under its validation layer
+# (vulkan-validationlayers), and fails on anything the layer says.
 #
 # For each api:
 #  - tools/rhi/mix_test.c: VDP2 in STATES random states (default 2000), every

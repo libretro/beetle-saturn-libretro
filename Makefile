@@ -65,6 +65,7 @@ endif
 # files.
 ifneq (,$(filter unix win,$(platform)))
    RHI_OPENGL ?= 1
+   RHI_VULKAN ?= 1
 endif
 
 GIT_VERSION := " $(shell git rev-parse --short HEAD || echo unknown)"
