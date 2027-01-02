@@ -134,6 +134,147 @@ static void test_sprite_window(void)
    check(!wrong, "sprite window: a layer is not cut in the 2x sprite's shape");
 }
 
+/* Draws the first lines of a progressive picture. */
+static void draw_lines(unsigned lines)
+{
+   EmulateSpecStruct spec;
+   unsigned line;
+
+   memset(&spec, 0, sizeof(spec));
+   spec.surface = surface;
+   spec.LineWidths = widths;
+   VDP2REND_StartFrame(&spec, false, -1);
+   for (line = 0; line < lines; line++)
+      VDP2REND_DrawLine((int)line, line, false);
+   VDP2REND_EndFrame();
+}
+
+/* The color of the dot at a column and a row of the zoomed layers' bitmap. */
+static uint16_t texel_color(unsigned col, unsigned row)
+{
+   const unsigned i = 1 + (col % 7) + 7 * (row % 5);
+
+   return (uint16_t)(0x8000 | i | ((35 - i) << 5) | (((i * 7) & 31) << 10));
+}
+
+/* Writes the first rows of a bitmap of 256 colors to the start of VRAM, and
+ * its colors. */
+static void write_bitmap(unsigned width)
+{
+   unsigned col, row, i;
+
+   for (row = 0; row < 16; row++)
+      for (col = 0; col < width; col += 2)
+         VDP2REND_Write16_DB(row * width + col,
+               (uint16_t)(((1 + (col % 7) + 7 * (row % 5)) << 8) | (1 + ((col + 1) % 7) + 7 * (row % 5))));
+   for (i = 1; i <= 35; i++)
+      VDP2REND_Write16_DB(VDP2_CRAM + i * 2, texel_color(i - 1, (i - 1) / 7));
+}
+
+/* A zoomed NBG0 is also drawn between its native dots and lines. Each native
+ * dot stays at the even pixel of the even row. */
+static void test_zoomed_layer(void)
+{
+   static const uint16_t modes[2] = { TVMD_352, TVMD_704 };
+   unsigned m, x, line, wrong;
+
+   for (m = 0; m < 2; m++)
+   {
+      const unsigned up_h = (modes[m] == TVMD_352);
+      /* The dots up to the bitmap's right edge */
+      const unsigned w = up_h ? 352 : 680;
+
+      memset(VDP2REND_GetLIB(0), 0, 4 * sizeof(struct VDP2Rend_LIB));
+      VDP2REND_Reset(true);
+      write_bitmap(1024);
+      reg(0x00, modes[m]);
+      reg(0x10, 0x44FF); /* CYCA0L: NBG0's bitmap in T0 and T1 */
+      for (x = 0x12; x < 0x20; x += 2)
+         reg(x, 0xFFFF);
+      reg(0x20, 0x0101); /* BGON: NBG0 on, color 0 is shown */
+      reg(0x28, 0x001E); /* CHCTLA: NBG0 is a 1024x512 bitmap, 256 colors */
+      reg(0x78, 0x0001); /* ZMXIN0, ZMXDN0: 1.5 bitmap dots for each dot */
+      reg(0x7A, 0x8000);
+      reg(0x7C, 0x0001); /* ZMYIN0, ZMYDN0: 1.5 bitmap rows for each line */
+      reg(0x7E, 0x8000);
+      reg(0x98, 0x0001); /* ZMCTL: NBG0 can be reduced to 1/2 */
+      reg(0xF8, 0x0006); /* PRINA */
+
+      draw_lines(4);
+      wrong = 0;
+      for (line = 0; line < 4; line++)
+         for (x = 0; x < w; x++)
+         {
+            /* Position in quarter dots: the dot, and half a dot or a line further */
+            const unsigned px = x * 6, py = line * 6;
+
+            if (up_h)
+            {
+               wrong += !shows(x * 2, line * 2, texel_color(px / 4, py / 4));
+               wrong += !shows(x * 2 + 1, line * 2, texel_color((px + 3) / 4, py / 4));
+               wrong += !shows(x * 2, line * 2 + 1, texel_color(px / 4, (py + 3) / 4));
+               wrong += !shows(x * 2 + 1, line * 2 + 1, texel_color((px + 3) / 4, (py + 3) / 4));
+            }
+            else
+            {
+               wrong += !shows(x, line * 2, texel_color(px / 4, py / 4));
+               wrong += !shows(x, line * 2 + 1, texel_color(px / 4, (py + 3) / 4));
+            }
+         }
+      check(!wrong, "zoomed layer: NBG0 is not drawn between its dots and lines");
+   }
+}
+
+/* RBG0 is drawn in four phases: at its native dots, and half a dot and half a
+ * line further. Each native dot stays at the even pixel of the even row. With
+ * mosaic, a block repeats its first dot in every phase. */
+static void test_rotation_layer(void)
+{
+   static const uint16_t modes[2] = { TVMD_352, TVMD_704 };
+   unsigned m, mosaic, x, c, r, line, wrong;
+
+   for (m = 0; m < 2; m++)
+   for (mosaic = 0; mosaic < 2; mosaic++)
+   {
+      VDP2REND_Reset(true);
+      write_bitmap(512);
+      for (line = 0; line < 4; line++)
+      {
+         struct VDP2Rend_LIB *lib = VDP2REND_GetLIB(line);
+
+         memset(lib, 0, sizeof(*lib));
+         /* 1.5 bitmap dots for each dot, and 1.5 bitmap rows for each line */
+         lib->rv[0].dX = 1536;
+         lib->rv[0].Ysp = line * 1536;
+         lib->rv[0].YspStep = 1536;
+         lib->rv[0].kx = 0x10000;
+         lib->rv[0].ky = 0x10000;
+      }
+      reg(0x00, modes[m]);
+      reg(0x0E, 0x00FF); /* RAMCTL: every bank has RBG0's bitmap data */
+      reg(0x20, 0x1010); /* BGON: RBG0 on, color 0 is shown */
+      reg(0x22, mosaic ? 0x0110 : 0); /* MZCTL: RBG0 in blocks of 2 dots */
+      reg(0x2A, 0x1200); /* CHCTLB: RBG0 is a 512x256 bitmap, 256 colors */
+      reg(0xFC, 0x0006); /* PRIR */
+
+      draw_lines(4);
+      wrong = 0;
+      for (line = 0; line < 4; line++)
+         /* The dots up to the bitmap's right edge */
+         for (x = 0; x < 340; x++)
+            for (r = 0; r < 2; r++)
+               for (c = 0; c < 2; c++)
+               {
+                  const unsigned px = mosaic ? ((x & ~1U) * 6) : (x * 6 + c * 3);
+                  const unsigned py = mosaic ? (line * 6) : (line * 6 + r * 3);
+
+                  wrong += !shows(x * 2 + c, line * 2 + r, texel_color(px / 4, py / 4));
+               }
+      check(!wrong, mosaic ? "rotation layer: a mosaic block of RBG0 does not repeat its first dot"
+                           : "rotation layer: RBG0 is not drawn between its dots and lines");
+   }
+}
+
 int main(void)
 {
    surface = MDFN_Surface_New(704, 576, 704);
@@ -144,6 +285,8 @@ int main(void)
 
    test_rows();
    test_sprite_window();
+   test_zoomed_layer();
+   test_rotation_layer();
 
    VDP2REND_Kill();
    MDFN_Surface_Delete(surface);

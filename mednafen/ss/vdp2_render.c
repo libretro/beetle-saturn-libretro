@@ -3522,7 +3522,7 @@ static void WinUp_Apply(const unsigned layers)
  }
 }
 
-/* phased: buf is one of the 2x phases. On a 640 or 704 wide line, RBGUp_Finish
+/* phased: buf is one of the 2x phases. On a 640 or 704 wide line, RBGUp_Row
  * then combines the phases and applies the window. */
 static void RBGPP(const unsigned layer, uint64_t* buf, const unsigned rbg_w, const bool phased)
 {
@@ -3549,12 +3549,12 @@ static void RBGPP(const unsigned layer, uint64_t* buf, const unsigned rbg_w, con
  ApplyLayerWin(layer, buf);
 }
 
-/* Draws the line's rotation layers from the values that SetupRotVars set. RBG0
- * goes to LB.rbg0 and RBG1 to LB.nbg[0]. */
-static void DrawRBGLayers(const unsigned rbg_w, const bool phased)
+/* Draws the line's rotation layers from the values that SetupRotVars set, RBG0
+ * to rbg0 and RBG1 to rbg1. A layer whose buffer is NULL is not drawn. */
+static void DrawRBGLayers(uint64_t* const rbg0, uint64_t* const rbg1, const unsigned rbg_w, const bool phased)
 {
   // RBG0
-  if(MDFN_LIKELY(BGON & 0x10))
+  if(MDFN_LIKELY((BGON & 0x10) && rbg0))
   {
    const bool igntp = (BGON >> 12) & 1;
    const bool bmen = (CHCTLB >> 9) & 1;
@@ -3590,14 +3590,14 @@ static void DrawRBGLayers(const unsigned rbg_w, const bool phased)
    // (window-decided), plus the pathological RPMD >= 2 with BGON&0x20
    // case, for which SetupRotVars fills LB.rotabsel with 0.
    if(RPMD < 2)
-    DrawRBG_ConstAB[bmen][colornum][igntp][priomode % 3][ccmode](0, RPMD, LB.rbg0, rbg_w, pix_base_or);
+    DrawRBG_ConstAB[bmen][colornum][igntp][priomode % 3][ccmode](0, RPMD, rbg0, rbg_w, pix_base_or);
    else
-    DrawRBG[bmen][colornum][igntp][priomode % 3][ccmode](0, LB.rbg0, rbg_w, pix_base_or);
-   RBGPP(4, LB.rbg0, rbg_w, phased);
+    DrawRBG[bmen][colornum][igntp][priomode % 3][ccmode](0, rbg0, rbg_w, pix_base_or);
+   RBGPP(4, rbg0, rbg_w, phased);
   }
 
   // RBG1
-  if(BGON & 0x20)
+  if((BGON & 0x20) && rbg1)
   {
    const bool igntp = (BGON >> 8) & 1;
    const unsigned colornum = ((unsigned)(4) < (unsigned)((CHCTLA >> 4) & 0x7) ? (unsigned)(4) : (unsigned)((CHCTLA >> 4) & 0x7));	// TODO: Test 5 ... 7
@@ -3630,8 +3630,8 @@ static void DrawRBGLayers(const unsigned rbg_w, const bool phased)
    // a future change to make RBGPP read rotabsel beyond w would
    // otherwise see stale content; T_DrawRBG_CAB only writes the [0,w)
    // range like its variable-ab sibling.
-   DrawRBG_ConstAB[false][colornum][igntp][priomode % 3][ccmode](1, 1, LB.nbg[0] + 8, rbg_w, pix_base_or);
-   RBGPP(0, LB.nbg[0] + 8, rbg_w, phased);
+   DrawRBG_ConstAB[false][colornum][igntp][priomode % 3][ccmode](1, 1, rbg1, rbg_w, pix_base_or);
+   RBGPP(0, rbg1, rbg_w, phased);
   }
 }
 
@@ -3648,7 +3648,6 @@ static void DrawRBGLayers(const unsigned rbg_w, const bool phased)
  * parameter set differs, or the table jumps), the native dot's coefficient is
  * used, because a value between them belongs to neither side. */
 static uint64_t RBGUp_Phase[2 /* RBG0, RBG1 */][4 /* phase */][352];
-static uint64_t RBGUp_Row1[2][704];
 static uint8_t RBGUp_LC[704];
 static struct
 {
@@ -3743,46 +3742,36 @@ static void RBGUp_Setup(const struct VDP2Rend_RotVars* rs, const unsigned rbg_w,
  }
 }
 
-/* Saves the phase that DrawRBGLayers has just drawn. */
-static void RBGUp_Store(const unsigned rbg_w, const unsigned phase)
+/* Mosaic repeats one dot over a block, so every phase shows phase 0 and only
+ * that one is drawn. */
+static INLINE bool RBGUp_Mosaic(const unsigned n)
 {
- for(unsigned n = 0; n < 2; n++)
- {
-  /* Mosaic repeats one dot over a block, so every phase shows phase 0. */
-  const bool mosaic = (MZCTL & (n ? 0x01 : 0x10)) && ((MZCTL >> 8) & 0xF);
-
-  if(!(BGON & (n ? 0x20 : 0x10)))
-   continue;
-
-  memcpy(RBGUp_Phase[n][phase], (phase && mosaic) ? RBGUp_Phase[n][0] : (n ? (LB.nbg[0] + 8) : LB.rbg0), rbg_w * sizeof(uint64_t));
- }
+ return (MZCTL & (n ? 0x01 : 0x10)) && ((MZCTL >> 8) & 0xF);
 }
 
-/* Combines the phases into rows. Row 0 goes to the layers' line buffers and row 1
- * to RBGUp_Row1. */
-static void RBGUp_Finish(const unsigned rbg_w, const unsigned rows)
+/* Combines two phases, which DrawRBGLayers drew to RBGUp_Phase, into one of the
+ * line's two rows. The row goes to the layers' line buffers. */
+static void RBGUp_Row(const unsigned rbg_w, const unsigned row)
 {
  for(unsigned n = 0; n < 2; n++)
  {
   if(!(BGON & (n ? 0x20 : 0x10)))
    continue;
 
-  for(unsigned row = 0; row < rows; row++)
+  uint64_t* const d = n ? (LB.nbg[0] + 8) : LB.rbg0;
+  const unsigned phase = RBGUp_Mosaic(n) ? 0 : (row << 1);
+  const uint64_t* const s0 = RBGUp_Phase[n][phase];
+  const uint64_t* const s1 = RBGUp_Phase[n][phase + !RBGUp_Mosaic(n)];
+
+  for(unsigned x = 0; MDFN_LIKELY(x < rbg_w); x++)
   {
-   uint64_t* const d = row ? RBGUp_Row1[n] : (n ? (LB.nbg[0] + 8) : LB.rbg0);
-   const uint64_t* const s0 = RBGUp_Phase[n][(row << 1) + 0];
-   const uint64_t* const s1 = RBGUp_Phase[n][(row << 1) + 1];
-
-   for(unsigned x = 0; MDFN_LIKELY(x < rbg_w); x++)
-   {
-    d[(x << 1) + 0] = s0[x];
-    d[(x << 1) + 1] = s1[x];
-   }
-
-   /* Windows count the dots of the full width, so RBGPP could not apply them. */
-   if(HRes & 0x2)
-    ApplyLayerWin(n ? WINLAYER_NBG0 : WINLAYER_RBG0, d);
+   d[(x << 1) + 0] = s0[x];
+   d[(x << 1) + 1] = s1[x];
   }
+
+  /* Windows count the dots of the full width, so RBGPP could not apply them. */
+  if(HRes & 0x2)
+   ApplyLayerWin(n ? WINLAYER_NBG0 : WINLAYER_RBG0, d);
  }
 }
 
@@ -4259,6 +4248,8 @@ static MDFN_FORCE_INLINE uint32_t MixIt_coloroffs_rgb24(uint32_t rgb_tmp,
 #define T_MixIt_BODY(DUALEN, SPECIAL, CCRTMD, CCMD) \
 {                                                                                                                                           \
  const uint32_t* lclut = &ColorCache[CurLCColor &~ 0x7F];                                                                                   \
+ /* A copy that the stores to target cannot change */                                                                                       \
+ const unsigned blurstep = BlurStep;                                                                                                        \
                                                                                                                                            \
  uint32_t line_pix_l;                                                                                                                       \
  {                                                                                                                                          \
@@ -4353,8 +4344,8 @@ static MDFN_FORCE_INLINE uint32_t MixIt_coloroffs_rgb24(uint32_t rgb_tmp,
   if((SPECIAL) == MIXIT_SPECIAL_GRAD)                                                                                                       \
   {                                                                                                                                         \
    const uint32_t blurpie = blursrc[i] >> PIX_RGB_SHIFT;                                                                                    \
-   const uint32_t blurprev1 = blursrc[(i >= BlurStep) ? (i - BlurStep) : 0] >> PIX_RGB_SHIFT;                                               \
-   const uint32_t blurprev0 = blursrc[(i >= (BlurStep << 1)) ? (i - (BlurStep << 1)) : 0] >> PIX_RGB_SHIFT;                                 \
+   const uint32_t blurprev1 = blursrc[(i >= blurstep) ? (i - blurstep) : 0] >> PIX_RGB_SHIFT;                                               \
+   const uint32_t blurprev0 = blursrc[(i >= (blurstep << 1)) ? (i - (blurstep << 1)) : 0] >> PIX_RGB_SHIFT;                                 \
                                                                                                                                            \
    blurcake = ((blurprev0 + blurprev1) - ((blurprev0 ^ blurprev1) & 0x01010101)) >> 1;                                                      \
    blurcake = ((blurcake + blurpie) - ((blurcake ^ blurpie) & 0x01010101)) >> 1;                                                            \
@@ -4855,8 +4846,8 @@ static INLINE void LoadLineState(const VDP2LineState* st)
  * uses it is drawn between its dots, but not between its lines. */
 typedef void (*nbg_draw_fn)(const unsigned n, uint64_t* bgbuf, const unsigned w, const uint32_t pix_base_or);
 
-static uint64_t NBGUp_Phase[2][8 + 704 + 8];
-static uint64_t NBGUp_Row1[2][704];
+static uint64_t NBGUp_Phase[2 /* phase */][8 + 352 + 8];
+static uint64_t NBGUp_Row1[2 /* NBG */][2 /* phase */][8 + 704 + 8];
 
 static INLINE bool NBGUp_Zoomed(const unsigned n)
 {
@@ -4867,49 +4858,71 @@ static INLINE bool NBGUp_Zoomed(const unsigned n)
  return CurXCoordInc[n] != 0x100 || YCoordInc[n] != 0x100;
 }
 
-/* Draws the layer and applies its window. Row 0 goes to the layer's line buffer
- * and row 1 to NBGUp_Row1. Returns true if the rows differ. */
+/* Draws the layer and applies its window. Row 0 goes to the layer's line buffer,
+ * and the phases of row 1 stay in NBGUp_Row1 until NBGUp_ShowRow1 puts them
+ * there. A line whose width is not doubled has one phase, drawn in place.
+ * Returns true if the rows differ. */
 static bool NBGUp_Draw(const nbg_draw_fn draw, const unsigned n, const unsigned w, const uint32_t pix_base_or, const unsigned up_h, const unsigned up_v)
 {
  uint64_t* const line = LB.nbg[n] + 8;
  const uint32_t x_scroll = CurXScrollIF[n];
  const uint32_t y_accum = MosEff_YCoordAccum[n];
  const unsigned rows = (up_v && !((SCRCTL >> (n << 3)) & 0x1)) ? 2 : 1;
+ bool differ = false;
 
  for(unsigned row = 0; row < rows; row++)
  {
-  uint64_t* const d = row ? NBGUp_Row1[n] : line;
-
   MosEff_YCoordAccum[n] = y_accum + (row ? (YCoordInc[n] >> 1) : 0);
 
   for(unsigned col = 0; col <= up_h; col++)
   {
-   uint64_t* const s = NBGUp_Phase[col] + 8;
+   uint64_t* const s = row ? (NBGUp_Row1[n][col] + 8) : (up_h ? (NBGUp_Phase[col] + 8) : line);
 
    CurXScrollIF[n] = x_scroll + (col ? (CurXCoordInc[n] >> 1) : 0);
    draw(n, s, w, pix_base_or);
    ApplyLayerWin(n, s);
-  }
 
-  if(up_h)
+   if(row)
+    differ |= (memcmp(s, up_h ? (NBGUp_Phase[col] + 8) : line, w * sizeof(uint64_t)) != 0);
+  }
+ }
+
+ if(up_h)
+ {
+  const uint64_t* const s0 = NBGUp_Phase[0] + 8;
+  const uint64_t* const s1 = NBGUp_Phase[1] + 8;
+
+  for(unsigned x = 0; MDFN_LIKELY(x < w); x++)
   {
-   const uint64_t* const s0 = NBGUp_Phase[0] + 8;
-   const uint64_t* const s1 = NBGUp_Phase[1] + 8;
-
-   for(unsigned x = 0; MDFN_LIKELY(x < w); x++)
-   {
-    d[(x << 1) + 0] = s0[x];
-    d[(x << 1) + 1] = s1[x];
-   }
+   line[(x << 1) + 0] = s0[x];
+   line[(x << 1) + 1] = s1[x];
   }
-  else
-   memcpy(d, NBGUp_Phase[0] + 8, w * sizeof(uint64_t));
  }
 
  CurXScrollIF[n] = x_scroll;
  MosEff_YCoordAccum[n] = y_accum;
 
- return rows == 2 && memcmp(line, NBGUp_Row1[n], (w << up_h) * sizeof(uint64_t));
+ return differ;
+}
+
+/* Puts row 1 in the layer's line buffer. */
+static void NBGUp_ShowRow1(const unsigned n, const unsigned w, const unsigned up_h)
+{
+ uint64_t* const line = LB.nbg[n] + 8;
+ const uint64_t* const s0 = NBGUp_Row1[n][0] + 8;
+
+ if(up_h)
+ {
+  const uint64_t* const s1 = NBGUp_Row1[n][1] + 8;
+
+  for(unsigned x = 0; MDFN_LIKELY(x < w); x++)
+  {
+   line[(x << 1) + 0] = s0[x];
+   line[(x << 1) + 1] = s1[x];
+  }
+ }
+ else
+  memcpy(line, s0, w * sizeof(uint64_t));
 }
 
 /* line: the scanline, or the scanline's row in an interlaced picture. */
@@ -5178,25 +5191,28 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
   //  has no user-layer-mask UI; the bit was always set, so the else
   //  was always dead.  Sprite draw runs unconditionally now.)
   MakeSpriteCCLUT();
-  {
-   const bool use_vdp1_alt = (ConsumerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE) && espec->InterlaceOn && (InterlaceMode == IM_DOUBLE) && field && LIB[vdp2_line].vdp1_alt_valid;
-   DrawSpriteData[(HRes & 0x2) >> 0x1][(SDCTL >> 8) & 0x1][SPCTL_Low](use_vdp1_alt ? LIB[vdp2_line].vdp1_line_alt : LIB[vdp2_line].vdp1_line, use_vdp1_alt ? LIB[vdp2_line].vdp1_alt_hires8 : LIB[vdp2_line].vdp1_hires8, w);
-  }
 
-  /* If the line has VDP1's 2x rows, the sprite layer is drawn again from them,
-   * after the other layers. On a 640 or 704 wide line, an 8 bpp framebuffer is
+  /* If the line has VDP1's 2x rows, the sprite layer is drawn from them, after
+   * the other layers. On a 640 or 704 wide line, an 8 bpp framebuffer is
    * doubled only in height, and a 16 bpp one fills the line only at 2x. */
   const bool spr_hires8 = LIB[vdp2_line].vdp1_hires8;
   const bool spr_up = Upscale && LIB[vdp2_line].vdp1_up_valid && (up_h ? !spr_hires8 : (!spr_hires8 || up_v));
   /* The layers that are drawn on the line, as WinUp_Apply takes them. */
   unsigned layers = ((BGON & 0x10) ? (1U << WINLAYER_RBG0) : 0) | ((BGON & 0x20) ? (1U << WINLAYER_NBG0) : 0);
+  /* Whether a layer's window reads the sprite window bits. */
+  bool spr_win = (WinControl[WINLAYER_CC] & 0x20);
 
-  WinUp = false;
-  if(spr_up && (SPCTL_Low & 0x10))
+  for(unsigned n = 0; n <= WINLAYER_RBG0; n++)
+   spr_win |= (bool)(WinControl[n] & 0x20);
+
+  WinUp = spr_up && (SPCTL_Low & 0x10) && spr_win;
+
+  /* The native sprite dots. With 2x rows, only a window that is applied before
+   * those are drawn reads them: a layer's, or the rotation parameter window. */
+  if(!spr_up || (spr_win && !WinUp) || ((BGON & 0x30) && (WinControl[WINLAYER_ROTPARAM] & 0x20)))
   {
-   WinUp = (WinControl[WINLAYER_CC] & 0x20);
-   for(unsigned n = 0; n <= WINLAYER_RBG0; n++)
-    WinUp |= (bool)(WinControl[n] & 0x20);
+   const bool use_vdp1_alt = (ConsumerDeinterlaceMode == VDP2_DEINT_PROGRESSIVE) && espec->InterlaceOn && (InterlaceMode == IM_DOUBLE) && field && LIB[vdp2_line].vdp1_alt_valid;
+   DrawSpriteData[(HRes & 0x2) >> 0x1][(SDCTL >> 8) & 0x1][SPCTL_Low](use_vdp1_alt ? LIB[vdp2_line].vdp1_line_alt : LIB[vdp2_line].vdp1_line, use_vdp1_alt ? LIB[vdp2_line].vdp1_alt_hires8 : LIB[vdp2_line].vdp1_hires8, w);
   }
 
   if(BGON & 0x30)
@@ -5267,15 +5283,15 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
        memcpy(RBGUp_LC, LB.lc, w);
      }
 
-     DrawRBGLayers(rbg_w, Upscale);
-
      if(Upscale)
-      RBGUp_Store(rbg_w, phase);
+      DrawRBGLayers((phase && RBGUp_Mosaic(0)) ? NULL : RBGUp_Phase[0][phase], (phase && RBGUp_Mosaic(1)) ? NULL : RBGUp_Phase[1][phase], rbg_w, true);
+     else
+      DrawRBGLayers(LB.rbg0, LB.nbg[0] + 8, rbg_w, false);
     }
 
     if(Upscale)
     {
-     RBGUp_Finish(rbg_w, 1U << up_v);
+     RBGUp_Row(rbg_w, 0);
 
      if(dot_lc)
       memcpy(LB.lc, RBGUp_LC, w);
@@ -5527,14 +5543,11 @@ static NO_INLINE void DrawLine(const uint16_t line, const uint16_t vdp2_line, co
     for(unsigned n = 0; n < 2; n++)
     {
      if(nbg_row1[n])
-      memcpy(LB.nbg[n] + 8, NBGUp_Row1[n], mix_w * sizeof(uint64_t));
+      NBGUp_ShowRow1(n, w, up_h);
     }
 
-    if(BGON & 0x10)
-     memcpy(LB.rbg0, RBGUp_Row1[0], mix_w * sizeof(uint64_t));
-
-    if(BGON & 0x20)
-     memcpy(LB.nbg[0] + 8, RBGUp_Row1[1], mix_w * sizeof(uint64_t));
+    if(BGON & 0x30)
+     RBGUp_Row(rbg_w, 1);
 
     if(WinUp)
     {
